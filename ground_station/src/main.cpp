@@ -35,6 +35,7 @@ static void IRAM_ATTR onRx() { rxFlag = true; }
 static bool haveData = false;
 static PositionPacket last;
 static float lastRssi = 0, lastSnr = 0;
+static int16_t radioState = RADIOLIB_ERR_NONE;
 static uint32_t lastRxMs = 0;
 static uint32_t lastScreenMs = 0;
 
@@ -48,13 +49,18 @@ static void initRadio() {
     int16_t st = radio.begin(LORA_FREQ_MHZ, LORA_BW_KHZ, LORA_SF, LORA_CR, LORA_SYNC_WORD,
                              LORA_POWER_DBM, LORA_PREAMBLE, LORA_TCXO_V);
     if (st != RADIOLIB_ERR_NONE) {
+        radioState = st;
         Serial.printf("LoRa init FAILED, code %d\n", st);
         return;
     }
     radio.setDio2AsRfSwitch(true);
     radio.setCRC(2);
     radio.setPacketReceivedAction(onRx);
-    radio.startReceive();
+    radioState = radio.startReceive();
+    if (radioState != RADIOLIB_ERR_NONE) {
+        Serial.printf("LoRa startReceive FAILED, code %d\n", radioState);
+        return;
+    }
     Serial.println("LoRa init ok, listening");
 }
 
@@ -63,18 +69,20 @@ static void handleRx() {
     uint8_t buf[64];
     size_t len = radio.getPacketLength();
     int16_t st = radio.readData(buf, sizeof(buf));
-    radio.startReceive();   // re-arm immediately
+    float rssi = radio.getRSSI();   // packet stats must be read before re-arming
+    float snr = radio.getSNR();
+    radio.startReceive();           // re-arm immediately
     if (st != RADIOLIB_ERR_NONE) {
         Serial.printf("RX error %d\n", st);
         return;
     }
     if (len != sizeof(PositionPacket) || buf[0] != PACKET_MAGIC || buf[1] != PACKET_VERSION) {
-        Serial.printf("RX ignored: len=%u magic=0x%02X ver=%u\n", (unsigned)len, buf[0], buf[1]);
+        Serial.printf("RX ignored: len=%u\n", (unsigned)len);
         return;
     }
     memcpy(&last, buf, sizeof(last));
-    lastRssi = radio.getRSSI();
-    lastSnr = radio.getSNR();
+    lastRssi = rssi;
+    lastSnr = snr;
     lastRxMs = millis();
     haveData = true;
     // CSV: GS,seq,fix,sats,lat,lon,alt_m,logger_uptime_ms,rssi,snr
@@ -94,7 +102,8 @@ static void drawScreen() {
     snprintf(b, sizeof(b), "GS      UP %s", up);
     u8g2.drawStr(0, 9, b);
 
-    if (!haveData)        snprintf(b, sizeof(b), "WAITING FOR LOGGER");
+    if (radioState != RADIOLIB_ERR_NONE) snprintf(b, sizeof(b), "RADIO FAIL %d", radioState);
+    else if (!haveData)   snprintf(b, sizeof(b), "WAITING FOR LOGGER");
     else if (linkOk)      snprintf(b, sizeof(b), "LINK OK %.1fs #%u", age / 1000.0, last.seq);
     else                  snprintf(b, sizeof(b), "LINK LOST %lus", (unsigned long)(age / 1000));
     u8g2.drawStr(0, 19, b);
@@ -110,7 +119,7 @@ static void drawScreen() {
             u8g2.drawStr(0, 29, "LAT --");
             u8g2.drawStr(0, 39, "LON --");
         }
-        snprintf(b, sizeof(b), "SAT %u FIX %c ALT %.0fm", last.sats, fix ? 'Y' : 'N', last.alt_dm / 10.0);
+        snprintf(b, sizeof(b), "S%u F:%c ALT %.0fm", last.sats, fix ? 'Y' : 'N', last.alt_dm / 10.0);
         u8g2.drawStr(0, 49, b);
         snprintf(b, sizeof(b), "RSSI %.0f SNR %.1f", lastRssi, lastSnr);
         u8g2.drawStr(0, 59, b);

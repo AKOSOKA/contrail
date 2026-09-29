@@ -1,0 +1,3 @@
+# PlatformIO's compile_commands.json uses xtensa-GCC flags that clang doesn't know.
+CompileFlags:
+  Remove: [-mlongcalls, -fstrict-volatile-bitfields, -fno-tree-switch-conversion, -mtext-section-literals, -mfix-esp32-psram-cache-issue]
