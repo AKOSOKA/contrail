@@ -1,20 +1,24 @@
 // Ground station GUI (Processing 4)
-// Reads the CSV the Heltec V3 ground station prints over USB serial and shows
-// position, altitude, logger uptime and link quality.
-//   GS,seq,fix,sats,lat,lon,alt_m,logger_uptime_ms,rssi,snr
+// Reads the telemetry lines the Heltec V3 ground station prints over USB serial (format in
+// telemetry.pde) and shows FSM state, Kalman/baro/GNSS altitude, velocity, raw sensors,
+// GNSS quality, link quality, a map track and time since the last packet.
 // Any other line from the board (boot messages, RX errors) goes to the console strip.
+//
+// Tabs: telemetry (parser, data model, CSV log)  demo (simulated flight)  map_tiles (OSM tiles)
 //
 // Keys: 1-9 pick a serial port   R rescan ports   P change port
 //       D demo data (no hardware)  H set home to current fix
-//       L toggle CSV logging       C clear track and charts
+//       L toggle CSV logging       C clear track, charts and peaks
+//       M map tiles on/off         T prefetch map tiles around the last fix
 
 import processing.serial.*;
 
 static final int BAUD = 115200;
-static final int HISTORY = 300;               // samples kept for charts
+static final int HISTORY = 1200;              // samples kept for charts (2 min at 10 Hz)
 static final int TRACK_MAX = 5000;            // track points kept
 static final int LINK_WARN_MS = 2000;         // packet age turns amber
 static final int LINK_LOST_MS = 5000;         // packet age turns red (matches the firmware's LINK_TIMEOUT_MS)
+static final float G = 9.81;
 
 Serial port;
 String portName = null;
@@ -23,44 +27,22 @@ boolean demo = false;
 final ArrayList<String> rxQueue = new ArrayList<String>();   // filled on the serial thread, drained in draw()
 String[] consoleLines = new String[4];
 
-// Latest packet
-boolean haveData = false;
-int seq = -1, sats = 0;
-boolean fix = false;
-double lat = 0, lon = 0;
-float altM = 0, rssi = 0, snr = 0;
-long loggerUptimeMs = 0;
-int lastRxMillis = 0;
-
-// Session stats
-int packets = 0, missed = 0, badLines = 0;
-float maxAltM = Float.NaN;
-
-// Home (reference point for the track, distance and bearing)
-boolean haveHome = false;
-double homeLat = 0, homeLon = 0;
-float homeAltM = 0;
-
-// Last-known-good fix, kept when the fix drops
-boolean haveLastFix = false;
-double fixLat = 0, fixLon = 0;
-
-FloatRing altHist = new FloatRing(HISTORY);
-FloatRing rssiHist = new FloatRing(HISTORY);
-FloatRing snrHist = new FloatRing(HISTORY);
-ArrayList<double[]> track = new ArrayList<double[]>();
-
-PrintWriter csvLog = null;
-String logName = "";
-
 PFont mono, monoBig;
 
 color BG = color(18, 20, 24), PANEL = color(30, 33, 40), EDGE = color(55, 60, 70);
 color TEXT = color(225), DIM = color(140), ACCENT = color(90, 170, 255);
 color GOOD = color(80, 200, 120), WARN = color(240, 180, 60), BAD = color(235, 80, 80);
+color PURPLE = color(190, 130, 255);
+
+// One colour per FSM state, same order as STATE_NAMES
+color[] STATE_COLORS = {
+  color(140), color(80, 200, 120), color(235, 80, 80), color(240, 140, 60),
+  color(240, 220, 80), color(90, 170, 255), color(190, 130, 255), color(80, 200, 200)
+};
 
 void setup() {
-  size(1100, 720);
+  size(1280, 760);
+  java.util.Locale.setDefault(java.util.Locale.US);   // '.' decimals in text and CSV everywhere
   surface.setTitle("Rocket Ground Station");
   surface.setResizable(true);
   mono = createFont("Monospaced", 14);
@@ -76,23 +58,34 @@ void draw() {
 
   background(BG);
   drawTopBar();
+  drawStateStrip(16, 58, width - 32, 40);
 
-  int left = 16, top = 64, colW = 330, gap = 14;
-  int bottom = height - 96;
-  int rightX = left + colW + gap, rightW = width - rightX - 16;
+  int top = 110, gap = 12, bottom = height - 96;
+  int c1x = 16, c1w = 300;
+  int c2x = c1x + c1w + gap, c2w = 270;
+  int rx = c2x + c2w + gap, rw = width - rx - 16;
 
   int y = top;
-  y = drawPositionPanel(left, y, colW) + gap;
-  y = drawAltitudePanel(left, y, colW) + gap;
-  y = drawLinkPanel(left, y, colW) + gap;
-  drawLoggerPanel(left, y, colW, bottom - y);
+  y = drawFlightPanel(c1x, y, c1w) + gap;
+  y = drawGnssPanel(c1x, y, c1w) + gap;
+  drawLinkPanel(c1x, y, c1w, bottom - y);
 
-  int trackH = (int)((bottom - top) * 0.55);
-  drawTrack(rightX, top, rightW, trackH);
-  int chartY = top + trackH + gap;
-  int chartH = (bottom - chartY - gap) / 2;
-  drawChart(rightX, chartY, rightW, chartH, "ALTITUDE (m)", altHist, null, ACCENT, 0);
-  drawChart(rightX, chartY + chartH + gap, rightW, chartH, "RSSI (dBm) / SNR (dB)", rssiHist, snrHist, WARN, GOOD);
+  y = top;
+  y = drawSensorPanel(c2x, y, c2w) + gap;
+  drawLoggerPanel(c2x, y, c2w, bottom - y);
+
+  int mapH = (int)((bottom - top) * 0.46);
+  drawTrack(rx, top, rw, mapH);
+  int chartY = top + mapH + gap;
+  int chartH = (bottom - chartY - 2 * gap) / 3;
+  drawChart(rx, chartY, rw, chartH, "ALTITUDE AGL (m)",
+    new FloatRing[] { altGnssHist, altBaroHist, altKfHist }, new color[] { DIM, PURPLE, ACCENT }, new String[] { "gnss", "baro", "kalman" });
+  chartY += chartH + gap;
+  drawChart(rx, chartY, rw, chartH, "VERTICAL VELOCITY (m/s)  /  ACCEL (m/s²)",
+    new FloatRing[] { accelHist, velHist }, new color[] { WARN, GOOD }, new String[] { "accel", "velocity" });
+  chartY += chartH + gap;
+  drawChart(rx, chartY, rw, bottom - chartY, "RSSI (dBm) / SNR (dB)",
+    new FloatRing[] { rssiBHist, rssiHist, snrHist }, new color[] { color(150, 110, 40), WARN, GOOD }, new String[] { "rssi B", "rssi", "snr" });
 
   drawConsole(16, height - 82, width - 32, 66);
 
@@ -163,121 +156,11 @@ void drainSerial() {
   for (String l : lines) handleLine(l, millis());
 }
 
-void handleLine(String line, int nowMs) {
-  if (line.length() == 0) return;
-  if (!line.startsWith("GS,")) { console(line); return; }
-
-  String[] f = split(line, ',');
-  if (f.length != 10) { badLines++; console("Bad line: " + line); return; }
-  try {
-    int nSeq = Integer.parseInt(f[1]);
-    boolean nFix = Integer.parseInt(f[2]) != 0;
-    int nSats = Integer.parseInt(f[3]);
-    double nLat = Double.parseDouble(f[4]);
-    double nLon = Double.parseDouble(f[5]);
-    float nAlt = Float.parseFloat(f[6]);
-    long nUp = Long.parseLong(f[7]);
-    float nRssi = Float.parseFloat(f[8]);
-    float nSnr = Float.parseFloat(f[9]);
-    applyPacket(nSeq, nFix, nSats, nLat, nLon, nAlt, nUp, nRssi, nSnr, nowMs);
-    logLine(line);
-  } catch (NumberFormatException e) {
-    badLines++;
-    console("Bad line: " + line);
-  }
-}
-
-void applyPacket(int nSeq, boolean nFix, int nSats, double nLat, double nLon, float nAlt,
-                 long nUp, float nRssi, float nSnr, int nowMs) {
-  // Count gaps in the 16-bit sequence. A logger reboot (uptime goes backwards) restarts counting.
-  if (haveData && nUp >= loggerUptimeMs) {
-    int gap = (nSeq - seq - 1) & 0xFFFF;
-    if (gap < 1000) missed += gap;
-  } else if (haveData) {
-    console("Logger restarted (uptime went backwards)");
-  }
-
-  seq = nSeq; fix = nFix; sats = nSats;
-  lat = nLat; lon = nLon; altM = nAlt;
-  loggerUptimeMs = nUp; rssi = nRssi; snr = nSnr;
-  lastRxMillis = nowMs;
-  haveData = true;
-  packets++;
-
-  rssiHist.add(rssi);
-  snrHist.add(snr);
-
-  if (fix) {
-    haveLastFix = true;
-    fixLat = lat; fixLon = lon;
-    if (!haveHome) setHome();
-    altHist.add(altM);
-    if (Float.isNaN(maxAltM) || altM > maxAltM) maxAltM = altM;
-    track.add(new double[] { lat, lon });
-    if (track.size() > TRACK_MAX) track.remove(0);
-  }
-}
-
-void setHome() {
-  if (!haveLastFix) return;
-  haveHome = true;
-  homeLat = fixLat; homeLon = fixLon; homeAltM = altM;
-  console(String.format("Home set to %.6f, %.6f", homeLat, homeLon));
-}
-
-// ---------------------------------------------------------------- CSV log
-
-void toggleLog() {
-  if (csvLog != null) {
-    csvLog.flush(); csvLog.close(); csvLog = null;
-    console("Logging stopped: " + logName);
-    return;
-  }
-  logName = String.format("logs/gs_%04d%02d%02d_%02d%02d%02d.csv", year(), month(), day(), hour(), minute(), second());
-  csvLog = createWriter(logName);
-  csvLog.println("pc_time_ms,tag,seq,fix,sats,lat,lon,alt_m,logger_uptime_ms,rssi,snr");
-  console("Logging to " + sketchPath(logName));
-}
-
-void logLine(String line) {
-  if (csvLog == null) return;
-  csvLog.println(System.currentTimeMillis() + "," + line);
-  csvLog.flush();
-}
-
 void exit() {
   if (csvLog != null) { csvLog.flush(); csvLog.close(); }
   closePort();
+  tileExec.shutdownNow();
   super.exit();
-}
-
-// ---------------------------------------------------------------- demo data
-
-float demoT = 0;
-int demoSeq = 0, demoNext = 0;
-
-// Fake a 2 Hz stream: pad wait, boost, coast, descent under chute with drift.
-void demoTick() {
-  if (millis() < demoNext) return;
-  demoNext = millis() + 500;
-  demoT += 0.5;
-  float t = demoT % 110;
-  float alt;   // 10 s on the pad, 3 s burn, coast, 20 m/s under chute
-  if (t < 10) alt = 0;
-  else if (t < 13) alt = 0.5 * 50 * sq(t - 10);
-  else { float c = t - 13; alt = 225 + 150 * c - 0.5 * 9.81 * c * c; }
-  float tApogee = 13 + 150 / 9.81;
-  if (t > tApogee) alt = max(0, 225 + 0.5 * 150 * 150 / 9.81 - 20 * (t - tApogee));
-  float drift = max(0, t - tApogee) * 4;
-  double la = 52.0 + (drift * 0.6 + random(-1, 1)) / 111320.0;
-  double lo = -1.0 + (drift + random(-1, 1)) / (111320.0 * cos(radians(52)));
-  boolean dropped = random(1) < 0.05;
-  demoSeq = (demoSeq + 1) & 0xFFFF;
-  if (dropped) return;
-  float r = -60 - alt / 30 + random(-3, 3);
-  String line = String.format("GS,%d,%d,%d,%.7f,%.7f,%.1f,%d,%.1f,%.1f",
-    demoSeq, 1, 9, la, lo, 120 + alt, (long)(demoT * 1000), r, 10 - alt / 150 + random(-1, 1));
-  handleLine(line, millis());
 }
 
 // ---------------------------------------------------------------- input
@@ -292,14 +175,18 @@ void keyPressed() {
   } else if (k == 'p') {
     closePort(); demo = false; scanPorts();
   } else if (k == 'd') {
-    closePort(); demo = true; console("Demo data on");
+    closePort(); demo = true; demoStart(); console("Demo data on");
   } else if (k == 'h') {
     setHome();
   } else if (k == 'l') {
     toggleLog();
   } else if (k == 'c') {
-    track.clear(); altHist.clear(); rssiHist.clear(); snrHist.clear();
-    maxAltM = Float.NaN;
+    clearHistory();
+  } else if (k == 'm') {
+    mapTiles = !mapTiles;
+    console("Map tiles " + (mapTiles ? "on" : "off"));
+  } else if (k == 't') {
+    prefetchTiles(1500);
   }
 }
 
@@ -338,7 +225,7 @@ void drawTopBar() {
     text("WAITING FOR LOGGER", width - 16, 24);
   } else {
     int age = millis() - lastRxMillis;
-    fill(age < LINK_WARN_MS ? GOOD : (age < LINK_LOST_MS ? WARN : BAD));
+    fill(ageColor(age));
     textFont(monoBig);
     text(String.format("%.1f s", age / 1000.0), width - 16, 22);
     textFont(mono);
@@ -346,10 +233,71 @@ void drawTopBar() {
   }
 }
 
+// Smooth green -> amber -> red as the packet age grows
+color ageColor(int age) {
+  if (age <= LINK_WARN_MS) return lerpColor(GOOD, WARN, constrain(age / (float)LINK_WARN_MS, 0, 1) * 0.3);
+  if (age <= LINK_LOST_MS) return lerpColor(WARN, BAD, (age - LINK_WARN_MS) / (float)(LINK_LOST_MS - LINK_WARN_MS));
+  return BAD;
+}
+
 String lossText() {
   int total = packets + missed;
   if (total == 0) return "";
   return String.format(" (%.1f%%)", 100.0 * missed / total);
+}
+
+// FSM states left to right; past states dimmed, the current one filled, plus the flight clock.
+void drawStateStrip(int x, int y, int w, int h) {
+  int clockW = 330;
+  int n = STATE_NAMES.length;
+  float bw = (w - clockW - 10) / (float)n;
+  textFont(mono);
+  textAlign(CENTER, CENTER);
+  boolean stale = haveData && millis() - lastRxMillis >= LINK_LOST_MS;
+  for (int i = 0; i < n; i++) {
+    float bx = x + i * bw;
+    color c = STATE_COLORS[i];
+    if (i == state) {
+      noStroke();
+      fill(stale ? lerpColor(c, PANEL, 0.6) : c);
+      rect(bx + 2, y, bw - 4, h, 6);
+      fill(BG);
+    } else {
+      stroke(i < state ? lerpColor(c, PANEL, 0.5) : EDGE);
+      fill(PANEL);
+      rect(bx + 2, y, bw - 4, h, 6);
+      fill(i < state ? lerpColor(c, PANEL, 0.3) : DIM);
+    }
+    text(STATE_NAMES[i], bx + bw / 2, y + h / 2 - 1);
+  }
+  noStroke();
+  if (state >= STATE_NAMES.length) {
+    fill(WARN);
+    textAlign(LEFT, CENTER);
+    text(stateName(state), x, y + h + 6);
+  }
+
+  // Flight clock and time in state, both from the logger's own uptime
+  float cx = x + w - clockW;
+  stroke(EDGE);
+  fill(PANEL);
+  rect(cx, y, clockW, h, 6);
+  noStroke();
+  textAlign(LEFT, CENTER);
+  fill(DIM);
+  text("T+", cx + 10, y + h / 2);
+  textFont(monoBig);
+  fill(launchUptimeMs >= 0 ? TEXT : DIM);
+  text(launchUptimeMs >= 0 ? formatClock(loggerUptimeMs - launchUptimeMs) : "--:--.-", cx + 34, y + h / 2 - 2);
+  textFont(mono);
+  textAlign(RIGHT, CENTER);
+  fill(DIM);
+  text(state >= 0 ? "in state " + formatClock(loggerUptimeMs - stateSinceMs) : "", cx + clockW - 10, y + h / 2);
+}
+
+String formatClock(long ms) {
+  ms = max(0, (int)ms);
+  return String.format("%02d:%04.1f", ms / 60000, (ms % 60000) / 1000.0);
 }
 
 int panel(int x, int y, int w, int h, String title) {
@@ -374,12 +322,44 @@ void row(int x, int y, int w, String label, String value, color c) {
   text(value, x + w - 12, y);
 }
 
-int drawPositionPanel(int x, int y, int w) {
-  int h = 150;
-  int ry = panel(x, y, w, h, "POSITION");
+// Row for a named field: "--" in dim text when the packet doesn't carry it.
+void fieldRow(int x, int y, int w, String label, String key, String fmt, color c) {
+  boolean ok = haveData && has(key);
+  row(x, y, w, label, ok ? String.format(fmt, v(key)) : "--", ok ? c : DIM);
+}
+
+String fmtOr(float f, String fmt) { return Float.isNaN(f) ? "--" : String.format(fmt, f); }
+
+int drawFlightPanel(int x, int y, int w) {
+  int h = 200;
+  int ry = panel(x, y, w, h, "FLIGHT");
+  textFont(monoBig);
+  textAlign(RIGHT, TOP);
+  float alt = bestAltM();
+  fill(Float.isNaN(alt) ? DIM : TEXT);
+  text(fmtOr(alt, "%.1f m"), x + w - 12, y + 4);
+  ry += 6;
+  fieldRow(x, ry, w, "Kalman altitude", "kf_alt_m", "%.1f m", ACCENT); ry += 20;
+  fieldRow(x, ry, w, "Baro altitude", "baro_alt_m", "%.1f m", PURPLE); ry += 20;
+  boolean gOk = haveData && fix && haveHome && !Float.isNaN(altM);
+  row(x, ry, w, "GNSS above home", gOk ? String.format("%.1f m", altM - homeAltM) : "--", gOk ? TEXT : DIM); ry += 20;
+  fieldRow(x, ry, w, "Vertical velocity", "kf_vel_ms", "%+.1f m/s", GOOD); ry += 20;
+  fieldRow(x, ry, w, "Vertical accel", "accel_ms2", "%+.1f m/s²", WARN); ry += 26;
+  row(x, ry, w, "Max altitude", fmtOr(maxAltM, "%.1f m"), Float.isNaN(maxAltM) ? DIM : TEXT); ry += 20;
+  row(x, ry, w, "Max velocity", fmtOr(maxVelMs, "%.1f m/s"), Float.isNaN(maxVelMs) ? DIM : TEXT); ry += 20;
+  row(x, ry, w, "Max accel", Float.isNaN(maxAccelMs2) ? "--" : String.format("%.1f g", maxAccelMs2 / G), Float.isNaN(maxAccelMs2) ? DIM : TEXT);
+  return y + h;
+}
+
+int drawGnssPanel(int x, int y, int w) {
+  int h = 158;
+  int ry = panel(x, y, w, h, "GNSS");
   if (!haveData) { row(x, ry, w, "no data", "", DIM); return y + h; }
-  row(x, ry, w, "GNSS fix", fix ? "YES" : "NO", fix ? GOOD : BAD); ry += 20;
+  row(x, ry, w, "Fix", fix ? "YES" : "NO", fix ? GOOD : BAD); ry += 20;
   row(x, ry, w, "Satellites", str(sats), sats >= 6 ? TEXT : WARN); ry += 20;
+  boolean hOk = has("hdop");
+  float hdop = (float)v("hdop");
+  row(x, ry, w, "HDOP", hOk ? String.format("%.1f", hdop) : "--", !hOk ? DIM : (hdop <= 2 ? GOOD : (hdop <= 5 ? WARN : BAD))); ry += 20;
   if (fix) {
     row(x, ry, w, "Lat", String.format("%.7f", lat), TEXT); ry += 20;
     row(x, ry, w, "Lon", String.format("%.7f", lon), TEXT); ry += 20;
@@ -398,29 +378,38 @@ int drawPositionPanel(int x, int y, int w) {
   return y + h;
 }
 
-int drawAltitudePanel(int x, int y, int w) {
-  int h = 110;
-  int ry = panel(x, y, w, h, "ALTITUDE (GNSS)");
-  boolean valid = haveData && fix;
-  row(x, ry, w, "MSL", valid ? String.format("%.1f m", altM) : "--", valid ? TEXT : DIM); ry += 20;
-  row(x, ry, w, "Above home", valid && haveHome ? String.format("%.1f m", altM - homeAltM) : "--", valid ? ACCENT : DIM); ry += 20;
-  boolean haveMax = !Float.isNaN(maxAltM);
-  row(x, ry, w, "Max above home", haveMax && haveHome ? String.format("%.1f m", maxAltM - homeAltM) : "--", haveMax ? TEXT : DIM);
-  return y + h;
+void drawLinkPanel(int x, int y, int w, int h) {
+  h = max(h, 60);
+  int ry = panel(x, y, w, h, "LINK");
+  if (!haveData && lastLnkMillis < 0) { row(x, ry, w, "no data", "", DIM); return; }
+  linkRow(x, ry, w, "RSSI", (float)v("rssi")); ry += 20;
+  float snr = (float)v("snr");
+  row(x, ry, w, "SNR", Float.isNaN(snr) ? "--" : String.format("%.1f dB", snr), Float.isNaN(snr) ? DIM : TEXT);
+  if (!Float.isNaN(snr)) bar(x + 90, ry + 3, w - 200, 10, map(snr, -20, 12, 0, 1), snr > 0 ? GOOD : (snr > -10 ? WARN : BAD));
+  ry += 20;
+  boolean diversity = has("rssi_b") || (!Double.isNaN(gs("radios")) && ((int)gs("radios") & 2) != 0);
+  if (diversity) { linkRow(x, ry, w, "RSSI B", (float)v("rssi_b")); ry += 20; }
+  if (has("ant")) {
+    int ant = (int)v("ant");
+    row(x, ry, w, "Decoded by", ant == 3 ? "both radios" : (ant == 2 ? "radio B" : "radio A"), ant == 3 ? GOOD : TEXT);
+    ry += 20;
+  }
+  row(x, ry, w, "Last seq", seq >= 0 ? "#" + seq : "--", TEXT); ry += 20;
+
+  // Ground station's own status line ($LNK), so a silent board is told apart from a silent rocket
+  if (ry + 20 > y + h) return;
+  boolean lnkFresh = lastLnkMillis >= 0 && millis() - lastLnkMillis < 3000;
+  String gsText = lastLnkMillis < 0 ? "no status" : (!lnkFresh ? "silent" : (gs("link") == 1 ? "link up" : "link down"));
+  row(x, ry, w, "Ground station", gsText, !lnkFresh ? BAD : (gs("link") == 1 ? GOOD : WARN)); ry += 20;
+  if (lastLnkMillis >= 0 && ry + 20 <= y + h) {
+    row(x, ry, w, "GS rx ok/lost/bad", String.format("%.0f / %.0f / %.0f", gs("rx_ok"), gs("rx_lost"), gs("rx_bad")), DIM);
+  }
 }
 
-int drawLinkPanel(int x, int y, int w) {
-  int h = 120;
-  int ry = panel(x, y, w, h, "LINK");
-  if (!haveData) { row(x, ry, w, "no data", "", DIM); return y + h; }
-  row(x, ry, w, "RSSI", String.format("%.0f dBm", rssi), TEXT);
-  bar(x + 110, ry + 3, w - 230, 10, map(rssi, -125, -40, 0, 1), rssi > -100 ? GOOD : (rssi > -115 ? WARN : BAD));
-  ry += 22;
-  row(x, ry, w, "SNR", String.format("%.1f dB", snr), TEXT);
-  bar(x + 110, ry + 3, w - 230, 10, map(snr, -20, 12, 0, 1), snr > 0 ? GOOD : (snr > -10 ? WARN : BAD));
-  ry += 22;
-  row(x, ry, w, "Last seq", "#" + seq, TEXT); ry += 20;
-  return y + h;
+void linkRow(int x, int y, int w, String label, float rssi) {
+  boolean ok = !Float.isNaN(rssi);
+  row(x, y, w, label, ok ? String.format("%.0f dBm", rssi) : "--", ok ? TEXT : DIM);
+  if (ok) bar(x + 90, y + 3, w - 200, 10, map(rssi, -125, -40, 0, 1), rssi > -100 ? GOOD : (rssi > -115 ? WARN : BAD));
 }
 
 void bar(float x, float y, float w, float h, float frac, color c) {
@@ -432,10 +421,60 @@ void bar(float x, float y, float w, float h, float frac, color c) {
   rect(x, y, w * frac, h, 3);
 }
 
+// Bar centred on zero for signed values, filling left or right.
+void centreBar(float x, float y, float w, float h, float value, float range, color c) {
+  noStroke();
+  fill(EDGE);
+  rect(x, y, w, h, 3);
+  stroke(DIM);
+  line(x + w / 2, y - 1, x + w / 2, y + h + 1);
+  noStroke();
+  if (Float.isNaN(value)) return;
+  float f = constrain(value / range, -1, 1) * w / 2;
+  fill(c);
+  if (f >= 0) rect(x + w / 2, y, f, h);
+  else rect(x + w / 2 + f, y, -f, h);
+}
+
+void gaugeRow(int x, int y, int w, String label, String key, float range, String fmt, color c) {
+  boolean ok = haveData && has(key);
+  float val = ok ? (float)v(key) : Float.NaN;
+  textFont(mono);
+  textAlign(LEFT, TOP);
+  fill(DIM);
+  text(label, x + 12, y);
+  centreBar(x + 50, y + 4, w - 150, 9, val, range, c);
+  textAlign(RIGHT, TOP);
+  fill(ok ? TEXT : DIM);
+  text(ok ? String.format(fmt, val) : "--", x + w - 12, y);
+}
+
+int drawSensorPanel(int x, int y, int w) {
+  int h = 300;
+  int ry = panel(x, y, w, h, "RAW SENSORS");
+  // LSM6DSO32 +-32 g, ADXL375 +-200 g
+  gaugeRow(x, ry, w, "ax", "ax", 32 * G, "%+.1f", ACCENT); ry += 20;
+  gaugeRow(x, ry, w, "ay", "ay", 32 * G, "%+.1f", ACCENT); ry += 20;
+  gaugeRow(x, ry, w, "az", "az", 32 * G, "%+.1f", ACCENT); ry += 20;
+  textAlign(RIGHT, TOP); fill(DIM); text("m/s²", x + w - 12, ry); ry += 18;
+  gaugeRow(x, ry, w, "gx", "gx", 500, "%+.0f", PURPLE); ry += 20;
+  gaugeRow(x, ry, w, "gy", "gy", 500, "%+.0f", PURPLE); ry += 20;
+  gaugeRow(x, ry, w, "gz", "gz", 500, "%+.0f", PURPLE); ry += 20;
+  textAlign(RIGHT, TOP); fill(DIM); text("°/s", x + w - 12, ry); ry += 18;
+  gaugeRow(x, ry, w, "hi-g", "high_g", 200, "%+.1f g", WARN); ry += 24;
+  fieldRow(x, ry, w, "Pressure", "pressure_pa", "%.0f Pa", TEXT); ry += 20;
+  fieldRow(x, ry, w, "Temperature", "temp_c", "%.1f °C", TEXT);
+  return y + h;
+}
+
 void drawLoggerPanel(int x, int y, int w, int h) {
   h = max(h, 60);
   int ry = panel(x, y, w, h, "LOGGER");
-  row(x, ry, w, "Uptime", haveData ? formatUptime(loggerUptimeMs) : "--", haveData ? TEXT : DIM);
+  row(x, ry, w, "Uptime", haveData ? formatUptime(loggerUptimeMs) : "--", haveData ? TEXT : DIM); ry += 20;
+  boolean bOk = haveData && has("batt_v");
+  float b = (float)v("batt_v");
+  row(x, ry, w, "Battery", bOk ? String.format("%.2f V", b) : "--", !bOk ? DIM : (b >= 3.7 ? GOOD : (b >= 3.5 ? WARN : BAD))); ry += 20;
+  row(x, ry, w, "Fields", haveData ? (headerFromBoard ? cur.size() + " from board" : cur.size() + " default") : "--", DIM);
 }
 
 String formatUptime(long ms) {
@@ -443,9 +482,9 @@ String formatUptime(long ms) {
   return String.format("%02d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60);
 }
 
-// Track in metres east/north of home, auto-scaled to fit, north up.
+// Track in metres east/north of home, auto-scaled to fit, north up, over map tiles when available.
 void drawTrack(int x, int y, int w, int h) {
-  panel(x, y, w, h, "TRACK (north up, relative to home - H to reset)");
+  panel(x, y, w, h, "MAP (north up, relative to home - H reset, M tiles, T prefetch)");
   if (!haveHome || track.isEmpty()) {
     fill(DIM);
     textAlign(CENTER, CENTER);
@@ -461,10 +500,12 @@ void drawTrack(int x, int y, int w, int h) {
   float scale = min(pw, ph) / 2 / (maxR * 1.15);
   float cx = px + pw / 2, cy = py + ph / 2;
 
+  boolean tiles = mapTiles && drawTiles(px, py, pw, ph, cx, cy, scale);
+
   // Range rings
   float ring = niceStep(maxR);
   noFill();
-  stroke(EDGE);
+  stroke(tiles ? color(120, 130, 145) : EDGE);
   for (float r = ring; r <= maxR * 1.15; r += ring) ellipse(cx, cy, 2 * r * scale, 2 * r * scale);
   line(cx - pw / 2, cy, cx + pw / 2, cy);
   line(cx, cy - ph / 2, cx, cy + ph / 2);
@@ -474,9 +515,13 @@ void drawTrack(int x, int y, int w, int h) {
   text(String.format("ring %.0f m", ring), px, py + ph);
   textAlign(CENTER, TOP);
   text("N", cx, py);
+  if (tiles) {
+    textAlign(RIGHT, BOTTOM);
+    text("© OpenStreetMap contributors", px + pw, py + ph);
+  }
 
   // Breadcrumbs
-  stroke(ACCENT, 160);
+  stroke(ACCENT, 200);
   strokeWeight(2);
   noFill();
   beginShape();
@@ -487,13 +532,27 @@ void drawTrack(int x, int y, int w, int h) {
   endShape();
   strokeWeight(1);
 
-  // Home and current/last position
+  // Home and current/last-known position
   noStroke();
   fill(GOOD);
   rect(cx - 4, cy - 4, 8, 8);
-  float[] cur = toLocal(fixLat, fixLon);
+  float[] pos = toLocal(fixLat, fixLon);
+  float mx = cx + pos[0] * scale, my = cy - pos[1] * scale;
   fill(fix ? BAD : WARN);
-  ellipse(cx + cur[0] * scale, cy - cur[1] * scale, 12, 12);
+  ellipse(mx, my, 12, 12);
+  if (!fix) {
+    textAlign(LEFT, CENTER);
+    text("last fix", mx + 10, my);
+  }
+
+  // Recovery readout: where to walk
+  double d = distanceM(homeLat, homeLon, fixLat, fixLon);
+  double b = bearingDeg(homeLat, homeLon, fixLat, fixLon);
+  textFont(monoBig);
+  textAlign(RIGHT, TOP);
+  fill(fix ? TEXT : WARN);
+  text(String.format("%.0f m  %03.0f°", d, b), px + pw, py - 4);
+  textFont(mono);
 }
 
 float[] toLocal(double la, double lo) {
@@ -523,17 +582,23 @@ float niceStep(float range) {
   return (n < 2 ? 1 : (n < 5 ? 2 : 5)) * mag;
 }
 
-void drawChart(int x, int y, int w, int h, String title, FloatRing a, FloatRing b, color ca, color cb) {
+// Line chart of one or more series sharing a y axis; series without data are left out.
+void drawChart(int x, int y, int w, int h, String title, FloatRing[] s, color[] c, String[] names) {
   panel(x, y, w, h, title);
   float px = x + 60, py = y + 30, pw = w - 72, ph = h - 40;
-  if (a.size() < 2) {
+  float lo = Float.MAX_VALUE, hi = -Float.MAX_VALUE;
+  boolean any = false;
+  for (FloatRing r : s) {
+    if (r.valid() < 2) continue;
+    lo = min(lo, r.min()); hi = max(hi, r.max());
+    any = true;
+  }
+  if (!any) {
     fill(DIM);
     textAlign(CENTER, CENTER);
     text("no data", x + w / 2, y + h / 2);
     return;
   }
-  float lo = a.min(), hi = a.max();
-  if (b != null && b.size() > 0) { lo = min(lo, b.min()); hi = max(hi, b.max()); }
   if (hi - lo < 1) { hi += 0.5; lo -= 0.5; }
   float pad = (hi - lo) * 0.1;
   lo -= pad; hi += pad;
@@ -545,23 +610,46 @@ void drawChart(int x, int y, int w, int h, String title, FloatRing a, FloatRing 
   stroke(EDGE);
   line(px, py, px, py + ph);
   line(px, py + ph, px + pw, py + ph);
+  if (lo < 0 && hi > 0) {
+    float zy = map(0, lo, hi, py + ph, py);
+    line(px, zy, px + pw, zy);
+  }
 
-  plotSeries(a, ca, px, py, pw, ph, lo, hi);
-  if (b != null) plotSeries(b, cb, px, py, pw, ph, lo, hi);
+  // Legend, right-aligned in the title row
+  float lx = x + w - 12;
+  textAlign(RIGHT, TOP);
+  for (int i = s.length - 1; i >= 0; i--) {
+    if (s[i].valid() < 2) continue;
+    fill(c[i]);
+    text(names[i], lx, y + 8);
+    lx -= textWidth(names[i]) + 6;
+    noStroke();
+    rect(lx - 10, y + 15, 10, 3);
+    lx -= 22;
+  }
+
+  for (int i = 0; i < s.length; i++) if (s[i].valid() >= 2) plotSeries(s[i], c[i], px, py, pw, ph, lo, hi);
   noStroke();
 }
 
+// NaN samples break the line.
 void plotSeries(FloatRing s, color c, float px, float py, float pw, float ph, float lo, float hi) {
   stroke(c);
   strokeWeight(1.5);
   noFill();
-  beginShape();
+  boolean open = false;
   int n = s.size();
   for (int i = 0; i < n; i++) {
+    float val = s.get(i);
+    if (Float.isNaN(val)) {
+      if (open) { endShape(); open = false; }
+      continue;
+    }
+    if (!open) { beginShape(); open = true; }
     float sx = px + pw * i / (float)(HISTORY - 1);
-    vertex(sx, map(s.get(i), lo, hi, py + ph, py));
+    vertex(sx, map(val, lo, hi, py + ph, py));
   }
-  endShape();
+  if (open) endShape();
   strokeWeight(1);
 }
 
@@ -581,7 +669,7 @@ void drawConsole(int x, int y, int w, int h) {
   fill(DIM);
   for (int i = 0; i < consoleLines.length; i++) text(consoleLines[i], x + 10, y + 4 + i * 15);
   textAlign(RIGHT, TOP);
-  text("P port  D demo  H home  L log  C clear", x + w - 10, y + 4);
+  text("P port  D demo  H home  L log  C clear  M tiles  T prefetch", x + w - 10, y + 4);
 }
 
 int pickerX() { return width / 2 - 260; }
@@ -621,20 +709,4 @@ int pickerRowAt(int mx, int my) {
   int i = (my - (y + 43)) / 24;
   if (my < y + 43 || i >= min(ports.length, 9)) return -1;
   return i;
-}
-
-// Fixed-size ring buffer for chart history.
-class FloatRing {
-  float[] v;
-  int start = 0, n = 0;
-  FloatRing(int cap) { v = new float[cap]; }
-  void add(float x) {
-    if (n < v.length) v[(start + n++) % v.length] = x;
-    else { v[start] = x; start = (start + 1) % v.length; }
-  }
-  float get(int i) { return v[(start + i) % v.length]; }
-  int size() { return n; }
-  void clear() { start = 0; n = 0; }
-  float min() { float m = Float.MAX_VALUE; for (int i = 0; i < n; i++) m = Math.min(m, get(i)); return m; }
-  float max() { float m = -Float.MAX_VALUE; for (int i = 0; i < n; i++) m = Math.max(m, get(i)); return m; }
 }
