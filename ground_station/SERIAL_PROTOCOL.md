@@ -38,8 +38,20 @@ Packet fields follow, in `packet.h` order:
 | `lat`, `lon` | Degrees, 7 decimals |
 | `gnss_alt_m` | GNSS altitude, metres, 1 decimal |
 | `uptime_ms` | Logger uptime |
+| `state` | Flight state: 0 CALIBRATION, 1 READY, 2 BOOST, 3 COAST, 4 APOGEE, 5 DROGUE, 6 MAIN, 7 TOUCHDOWN |
+| `flags` | `TLM_FLAG_*` bits from `packet.h` (fix, logger hears ACKs, logging, baro/IMU/high-g/flash OK) |
+| `hdop` | GNSS HDOP, empty when unknown |
+| `kf_alt_m`, `kf_vel_ms` | Kalman height above the pad and vertical velocity |
+| `baro_alt_m` | Barometric height above the pad (median-filtered) |
+| `ax`, `ay`, `az` | LSM6DSO32 acceleration, m/s² |
+| `accel_ms2` | Magnitude of that acceleration, m/s² |
+| `high_g` | ADXL375 peak \|a\| since the previous packet, g |
+| `tilt_deg` | Tilt from vertical |
+| `batt_v`, `temp_c` | Logger battery and board temperature |
+| `logger_link` | 1 = the logger is hearing this ground station's ACKs |
+| `up_rssi` | RSSI of those ACKs at the logger, empty if none |
 
-When the logger's packet gains fields (FSM state, Kalman height/velocity, IMU, baro), they are appended here in `packet.h` order. Map fields by name using the latest `$HDR` line, so fields can be added or reordered without breaking the GUI.
+Fields may be appended as the packet grows. Map fields by name using the latest `$HDR` line, so fields can be added or reordered without breaking the GUI.
 
 Time since the last packet is not sent; the GUI computes it from when `$TLM` lines arrive.
 

@@ -1,0 +1,42 @@
+// Register-level drivers for the I2C sensor stack (RocketLoggerV2.md 2.1 / 3.3):
+// BMP280 barometer, LSM6DSO32 IMU (+-32 g / 2000 dps) and ADXL375 (+-200 g).
+// Each sensor keeps health counters for the screen and the portal (3.3, 3.9).
+#pragma once
+#include <stdint.h>
+
+struct SensorHealth {
+    bool     present = false;
+    uint8_t  addr = 0;
+    uint32_t reads = 0;
+    uint32_t errors = 0;          // NACK / short reads
+    uint32_t lastOkMs = 0;        // millis() of the last good read
+    uint32_t maxGapUs = 0;        // longest time between good reads (bus saturation check)
+    uint32_t lastOkUs = 0;
+};
+
+struct ImuRaw   { float ax, ay, az; float gx, gy, gz; float tempC; };  // g, dps
+struct HighGRaw { float ax, ay, az; };                                 // g
+struct BaroRaw  { float pressurePa; float tempC; };
+
+class Sensors {
+public:
+    void begin();
+    // Re-probe anything missing (call about once a second, not in flight-critical paths).
+    void reprobe();
+
+    bool readImu(ImuRaw &out);
+    bool readHighG(HighGRaw &out);
+    bool readBaro(BaroRaw &out);
+
+    SensorHealth imu, highg, baro;
+
+private:
+    bool initImu();
+    bool initHighG();
+    bool initBaro();
+    void markOk(SensorHealth &h);
+
+    // BMP280 trimming
+    uint16_t T1_ = 0, P1_ = 0;
+    int16_t T2_ = 0, T3_ = 0, P2_ = 0, P3_ = 0, P4_ = 0, P5_ = 0, P6_ = 0, P7_ = 0, P8_ = 0, P9_ = 0;
+};
