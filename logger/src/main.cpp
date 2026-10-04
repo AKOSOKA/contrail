@@ -85,16 +85,23 @@ static void sendPosition() {
                   p.lat_e7 / 1e7, p.lon_e7 / 1e7, p.alt_dm / 10.0, lastTxState);
 }
 
-// Print one fixed-width (26 char) line so text overwrites itself without clearing the screen.
+// Display: 160x80 panel, rotation 1 (landscape), text size 2 -> 13 chars x 5 rows of 12x16 px cells.
+#define TFT_TEAL      0x0679   // RGB565 teal (0,204,204-ish); tweak to taste
+#define TFT_BG        0x0000
+#define TFT_TEXT_SIZE 2
+#define TFT_COLS      13
+#define TFT_ROW_H     (8 * TFT_TEXT_SIZE)
+
+// Print one fixed-width line so text overwrites itself without clearing the screen.
 static void line(int row, const char *fmt, ...) {
     char buf[40];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    char padded[27];
-    snprintf(padded, sizeof(padded), "%-26s", buf);
-    tft.setCursor(0, row * 8);
+    char padded[TFT_COLS + 1];
+    snprintf(padded, sizeof(padded), "%-*.*s", TFT_COLS, TFT_COLS, buf);
+    tft.setCursor(0, row * TFT_ROW_H);
     tft.print(padded);
 }
 
@@ -102,20 +109,19 @@ static void drawScreen() {
     char up[12];
     formatUptime(up, sizeof(up), millis());
     bool fix = gps.location.isValid() && gps.location.age() < 3000;
-    tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
-    line(0, "LOGGER      UP %s", up);
-    line(1, "FIX: %s   SAT: %u", fix ? "YES" : "NO ", gps.satellites.isValid() ? (unsigned)gps.satellites.value() : 0u);
+    unsigned sats = gps.satellites.isValid() ? (unsigned)gps.satellites.value() : 0u;
+    tft.setTextColor(TFT_TEAL, TFT_BG);
+    line(0, "UP %s", up);
+    line(1, "FIX %s SAT %u", fix ? "Y" : "N", sats);
     if (fix) {
-        line(3, "LAT %.6f", gps.location.lat());
-        line(4, "LON %.6f", gps.location.lng());
-        line(5, "ALT %.1f m", gps.altitude.meters());
+        line(2, "%.6f", gps.location.lat());
+        line(3, "%.6f", gps.location.lng());
+        line(4, "A%.0fm TX%lu%s", gps.altitude.meters(), (unsigned long)txCount, lastTxState == RADIOLIB_ERR_NONE ? "" : "!");
     } else {
-        line(3, "LAT --");
-        line(4, "LON --");
-        line(5, "ALT --");
+        line(2, "LAT --");
+        line(3, "LON --");
+        line(4, "TX %lu%s", (unsigned long)txCount, lastTxState == RADIOLIB_ERR_NONE ? "" : " ERR");
     }
-    line(7, "TX #%lu  %s", (unsigned long)txCount, lastTxState == RADIOLIB_ERR_NONE ? "ok" : "ERR");
-    line(8, "GNSS chars: %lu", (unsigned long)gps.charsProcessed());
 }
 
 void setup() {
@@ -130,10 +136,12 @@ void setup() {
     delay(100);
 
     tftSPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
-    tft.initR(INITR_MINI160x80);          // if colours look inverted, try INITR_MINI160x80_PLUGIN
+    tft.initR(INITR_MINI160x80);   // white background / garbled edge rows? try INITR_MINI160x80_PLUGIN
+    // tft.invertDisplay(true);    // uncomment if colours still look inverted
     tft.setRotation(1);
-    tft.fillScreen(ST77XX_BLACK);
-    tft.setTextSize(1);
+    tft.fillScreen(TFT_BG);
+    tft.setTextSize(TFT_TEXT_SIZE);
+    tft.setTextWrap(false);
 
     gnssSerial.setRxBufferSize(1024);     // radio.transmit() blocks ~50 ms; don't drop NMEA meanwhile
     gnssSerial.begin(GNSS_BAUD, SERIAL_8N1, GNSS_RX, GNSS_TX);
