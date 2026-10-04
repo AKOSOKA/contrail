@@ -3,7 +3,8 @@
 // - optional second SX1262 for diversity reception, best copy of each packet wins
 // - sends a small ACK back to the logger so it can show its own link status (3.10)
 // - forwards each packet over USB serial as a checksummed line (SERIAL_PROTOCOL.md)
-// - OLED: link up/lost, RSSI/SNR, position; PRG button flips to a link-stats page
+// - OLED: link up/lost, flight state, Kalman height/velocity, position, RSSI/SNR;
+//   PRG button flips to a link-stats page
 
 #include <Arduino.h>
 #include <SPI.h>
@@ -132,6 +133,7 @@ static void sendAck() {
     a.magic = PACKET_MAGIC;
     a.version = PACKET_VERSION;
     a.type = PACKET_TYPE_ACK;
+    a.link_id = linkIdFromPhrase(LINK_PHRASE_DEFAULT);
     a.ack_seq = last.seq;
     a.rssi_dbm = (int8_t)constrain(lroundf(lastRssi), -128, 127);
     a.snr_qdb = (int8_t)constrain(lroundf(lastSnr * 4), -128, 127);
@@ -253,18 +255,15 @@ static void drawLinkLine(char *b, size_t n) {
 
 static void drawMainPage(char *b, size_t n) {
     if (!haveData) return;
-    if (last.fix) {
-        snprintf(b, n, "LAT %.6f", last.lat);
-        u8g2.drawStr(0, 29, b);
-        snprintf(b, n, "LON %.6f", last.lon);
-        u8g2.drawStr(0, 39, b);
-    } else {
-        u8g2.drawStr(0, 29, "LAT --");
-        u8g2.drawStr(0, 39, "LON --");
-    }
+    snprintf(b, n, "%-6s H %.0fm V %.0f", packetStateName(last.state), last.kfAltM, last.kfVelMs);
+    u8g2.drawStr(0, 29, b);
+    if (last.fix) snprintf(b, n, "%.5f %.5f", last.lat, last.lon);
+    else snprintf(b, n, "LAT -- LON --");
+    u8g2.drawStr(0, 39, b);
     snprintf(b, n, "S%u F:%c ALT %.0fm", last.sats, last.fix ? 'Y' : 'N', last.altM);
     u8g2.drawStr(0, 49, b);
-    snprintf(b, n, "RSSI %.0f SNR %.1f", lastRssi, lastSnr);
+    // "UL" = the logger is hearing our ACKs
+    snprintf(b, n, "RSSI %.0f SNR %.1f%s", lastRssi, lastSnr, (last.flags & TLM_FLAG_LINK_UP) ? " UL" : "");
     u8g2.drawStr(0, 59, b);
 }
 
@@ -274,7 +273,7 @@ static void drawStatsPage(char *b, size_t n) {
     u8g2.drawStr(0, 29, b);
     snprintf(b, n, "BAD %lu ACK %lu", (unsigned long)rxBad, (unsigned long)acksTx);
     u8g2.drawStr(0, 39, b);
-    snprintf(b, n, "OK %.0f%% TO %.1fs", total ? 100.0 * rxOk / total : 0.0, linkTimeoutMs() / 1000.0);
+    snprintf(b, n, "OK %.0f%% BATT %.2fV", total ? 100.0 * rxOk / total : 0.0, haveData ? last.battV : 0.0f);
     u8g2.drawStr(0, 49, b);
     if (!chains[1].ok) {
         snprintf(b, n, "R1 %.0f/%.1f R2 --", chains[0].lastRssi, chains[0].lastSnr);
