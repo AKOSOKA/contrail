@@ -11,8 +11,8 @@
 // Empty values mean "not available" and show as "--".
 //
 // Field names the GUI displays (others are kept for the CSV log only):
-//   ant rssi snr rssi_b snr_b seq fix sats hdop lat lon gnss_alt_m uptime_ms state
-//   baro_alt_m kf_alt_m kf_vel_ms accel_ms2 ax ay az (m/s^2) gx gy gz (deg/s) high_g (g)
+//   ant rssi snr rssi_b snr_b seq fix sats hdop lat lon gnss_alt_m uptime_ms state tilt_deg
+//   baro_alt_m kf_alt_m kf_vel_ms accel_ms2 (|a|) ax ay az (m/s^2) gx gy gz (deg/s) high_g (g)
 //   pressure_pa temp_c batt_v
 
 // Used for $TLM lines that arrive before the first $HDR (SERIAL_PROTOCOL.md as of v1 packets).

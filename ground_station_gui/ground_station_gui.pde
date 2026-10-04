@@ -81,7 +81,7 @@ void draw() {
   drawChart(rx, chartY, rw, chartH, "ALTITUDE AGL (m)",
     new FloatRing[] { altGnssHist, altBaroHist, altKfHist }, new color[] { DIM, PURPLE, ACCENT }, new String[] { "gnss", "baro", "kalman" });
   chartY += chartH + gap;
-  drawChart(rx, chartY, rw, chartH, "VERTICAL VELOCITY (m/s)  /  ACCEL (m/s²)",
+  drawChart(rx, chartY, rw, chartH, "VERTICAL VELOCITY (m/s)  /  |ACCEL| (m/s²)",
     new FloatRing[] { accelHist, velHist }, new color[] { WARN, GOOD }, new String[] { "accel", "velocity" });
   chartY += chartH + gap;
   drawChart(rx, chartY, rw, bottom - chartY, "RSSI (dBm) / SNR (dB)",
@@ -344,7 +344,7 @@ int drawFlightPanel(int x, int y, int w) {
   boolean gOk = haveData && fix && haveHome && !Float.isNaN(altM);
   row(x, ry, w, "GNSS above home", gOk ? String.format("%.1f m", altM - homeAltM) : "--", gOk ? TEXT : DIM); ry += 20;
   fieldRow(x, ry, w, "Vertical velocity", "kf_vel_ms", "%+.1f m/s", GOOD); ry += 20;
-  fieldRow(x, ry, w, "Vertical accel", "accel_ms2", "%+.1f m/s²", WARN); ry += 26;
+  fieldRow(x, ry, w, "Accel |a|", "accel_ms2", "%.1f m/s²", WARN); ry += 26;
   row(x, ry, w, "Max altitude", fmtOr(maxAltM, "%.1f m"), Float.isNaN(maxAltM) ? DIM : TEXT); ry += 20;
   row(x, ry, w, "Max velocity", fmtOr(maxVelMs, "%.1f m/s"), Float.isNaN(maxVelMs) ? DIM : TEXT); ry += 20;
   row(x, ry, w, "Max accel", Float.isNaN(maxAccelMs2) ? "--" : String.format("%.1f g", maxAccelMs2 / G), Float.isNaN(maxAccelMs2) ? DIM : TEXT);
@@ -462,6 +462,7 @@ int drawSensorPanel(int x, int y, int w) {
   gaugeRow(x, ry, w, "gz", "gz", 500, "%+.0f", PURPLE); ry += 20;
   textAlign(RIGHT, TOP); fill(DIM); text("°/s", x + w - 12, ry); ry += 18;
   gaugeRow(x, ry, w, "hi-g", "high_g", 200, "%+.1f g", WARN); ry += 24;
+  fieldRow(x, ry, w, "Tilt", "tilt_deg", "%.1f°", TEXT); ry += 20;
   fieldRow(x, ry, w, "Pressure", "pressure_pa", "%.0f Pa", TEXT); ry += 20;
   fieldRow(x, ry, w, "Temperature", "temp_c", "%.1f °C", TEXT);
   return y + h;
