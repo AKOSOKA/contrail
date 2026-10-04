@@ -83,6 +83,8 @@ static bool initChain(RxChain &c, int n, float tcxo, bool dio2Switch, void (*isr
     int16_t st = c.radio->begin(LORA_FREQ_MHZ, LORA_BW_KHZ, LORA_SF, LORA_CR, LORA_SYNC_WORD,
                                 LORA_POWER_DBM, LORA_PREAMBLE, tcxo);
     if (st == RADIOLIB_ERR_NONE && dio2Switch) st = c.radio->setDio2AsRfSwitch(true);
+    if (st == RADIOLIB_ERR_NONE) st = c.radio->setCurrentLimit(LORA_CURRENT_MA);
+    if (st == RADIOLIB_ERR_NONE) st = c.radio->setRxBoostedGainMode(true);   // ~2 dB better sensitivity
     if (st == RADIOLIB_ERR_NONE) st = c.radio->setCRC(2);
     if (st == RADIOLIB_ERR_NONE) {
         c.radio->setPacketReceivedAction(isr);

@@ -23,6 +23,8 @@ void telemetryBegin(float freqMhz, uint8_t id) {
                              LORA_PREAMBLE, LORA_TCXO_V);
     if (st == RADIOLIB_ERR_NONE) {
         radio.setDio2AsRfSwitch(true);
+        radio.setCurrentLimit(LORA_CURRENT_MA);
+        radio.setRxBoostedGainMode(true);   // ~2 dB better ACK sensitivity
         radio.setCRC(2);
         radio.setDio1Action(onDio1);
         st = radio.startReceive();

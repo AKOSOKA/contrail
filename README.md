@@ -13,7 +13,7 @@ An all-in-one hobby rocketry flight computer using IMUs, barometric pressure dat
 | `tools/` | Host-side helper scripts (offline IMU calibration fit) | Python 3 + numpy |
 | `ground_station_gui/` | Laptop GUI | Processing (open the folder via File > Open) |
 
-`packet.h` is duplicated in `logger/include` and `ground_station/include`; keep the two copies identical. Packet version 2 (flight state, Kalman, sensors) also moved the radio to 500 kHz bandwidth, so **reflash the logger and the ground station together**.
+`packet.h` is duplicated in `logger/include` and `ground_station/include`; keep the two copies identical. Packet version 2 (flight state, Kalman, sensors) also moved the radio to 500 kHz bandwidth (now SF8, 22 dBm), so **reflash the logger and the ground station together**.
 The ground station's USB serial output (read by the GUI) is specified in `ground_station/SERIAL_PROTOCOL.md`.
 See `RocketLoggerV2.md` for the full system design, `docs/CALIBRATION.md` for sensor calibration and `docs/PREFLIGHT_CHECKLIST.md` for the first-time setup and pre-flight checklist.
 

@@ -6,14 +6,17 @@
 #define PACKET_MAGIC   0xA5
 #define PACKET_VERSION 2
 
-// Radio settings shared by both ends. 500 kHz bandwidth keeps a telemetry packet
-// at ~24 ms on air, so 10 Hz downlink plus the ground station's ACKs fit.
+// Radio settings shared by both ends, tuned for link margin (launch sites are outside
+// the EU and manage airtime themselves). SF8 at 500 kHz puts a telemetry packet at
+// ~44 ms on air, so 10 Hz downlink plus the ground station's ACKs still fit; SF8 buys
+// ~2.5 dB over SF7. 22 dBm is the SX1262 maximum (+8 dB over the old 14 dBm).
 #define LORA_FREQ_MHZ   868.0f // default; the logger's portal can change it (ground station must match)
 #define LORA_BW_KHZ     500.0f
-#define LORA_SF         7
+#define LORA_SF         8
 #define LORA_CR         5      // 4/5
 #define LORA_SYNC_WORD  0x2B   // non-default so stray LoRa traffic is ignored
-#define LORA_POWER_DBM  14
+#define LORA_POWER_DBM  22
+#define LORA_CURRENT_MA 140.0f // PA over-current limit; RadioLib's 60 mA default clips 22 dBm
 #define LORA_PREAMBLE   8
 
 #define LINK_PHRASE_DEFAULT "rocket"   // default link phrase (portal setting on the logger)
