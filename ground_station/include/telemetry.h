@@ -18,5 +18,9 @@ struct Telemetry {
 // True when buf holds a well-formed telemetry packet (length, magic, version).
 bool decodeTelemetry(const uint8_t *buf, size_t len, Telemetry &out);
 
+// Names of the fields appendTelemetryFields writes, comma-separated, same order.
+// Sent in the $HDR line so the GUI can map $TLM fields by name.
+extern const char TELEMETRY_FIELD_NAMES[];
+
 // Appends the packet fields to a $TLM line, in packet.h order.
 void appendTelemetryFields(const Telemetry &t, SerialLine &line);

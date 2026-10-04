@@ -16,6 +16,8 @@ bool decodeTelemetry(const uint8_t *buf, size_t len, Telemetry &out) {
     return true;
 }
 
+const char TELEMETRY_FIELD_NAMES[] = "seq,fix,sats,lat,lon,gnss_alt_m,uptime_ms";
+
 void appendTelemetryFields(const Telemetry &t, SerialLine &line) {
     char d[16];
     line.addUInt(t.seq);

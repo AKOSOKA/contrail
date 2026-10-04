@@ -19,14 +19,14 @@ $TYPE,field,field,...*CCCC\r\n
 ### `$TLM`: one per received telemetry packet
 
 ```
-$TLM,ant,rssi,snr,rssi2,snr2,<packet fields>*CCCC
+$TLM,ant,rssi,snr,rssi_b,snr_b,<packet fields>*CCCC
 ```
 
 | Field | Meaning |
 |---|---|
 | `ant` | Bitmask of radios that decoded this packet: 1 = onboard radio, 2 = diversity radio, 3 = both |
 | `rssi`, `snr` | From the copy that was used (best RSSI), dBm and dB, 1 decimal |
-| `rssi2`, `snr2` | Diversity radio's own reading, empty if it is not fitted or missed this packet |
+| `rssi_b`, `snr_b` | Diversity radio's own reading, empty if it is not fitted or missed this packet |
 
 Packet fields follow, in `packet.h` order:
 
@@ -36,12 +36,20 @@ Packet fields follow, in `packet.h` order:
 | `fix` | 1 = GNSS fix valid |
 | `sats` | Satellites in use |
 | `lat`, `lon` | Degrees, 7 decimals |
-| `alt_m` | GNSS altitude, metres, 1 decimal |
-| `logger_uptime_ms` | Logger uptime |
+| `gnss_alt_m` | GNSS altitude, metres, 1 decimal |
+| `uptime_ms` | Logger uptime |
 
-When the logger's packet gains fields (FSM state, Kalman height/velocity, IMU, baro), they are appended here in `packet.h` order. Parse by position and ignore extra trailing fields so an older GUI keeps working.
+When the logger's packet gains fields (FSM state, Kalman height/velocity, IMU, baro), they are appended here in `packet.h` order. Map fields by name using the latest `$HDR` line, so fields can be added or reordered without breaking the GUI.
 
 Time since the last packet is not sent; the GUI computes it from when `$TLM` lines arrive.
+
+### `$HDR`: names of the `$TLM` fields
+
+```
+$HDR,TLM,ant,rssi,snr,rssi_b,snr_b,seq,fix,sats,lat,lon,gnss_alt_m,uptime_ms*CCCC
+```
+
+Sent at boot and every 5 s. After `HDR,` comes the line type it describes, then that type's field names in order. Field names follow the GUI's vocabulary (`state`, `kf_alt_m`, `kf_vel_ms`, `baro_alt_m`, ...) as the logger's packet grows.
 
 ### `$LNK`: ground station status, once a second
 
@@ -71,6 +79,7 @@ Boot and diagnostic messages. The text is everything after `MSG,` and may contai
 
 ```
 $MSG,Ground station starting*C6AE
+$HDR,TLM,ant,rssi,snr,rssi_b,snr_b,seq,fix,sats,lat,lon,gnss_alt_m,uptime_ms*D876
 $TLM,1,-62.0,9.5,,,412,1,9,51.5007292,-0.1246254,48.3,412337*E511
 $LNK,60012,1,58,2,0,58,1*6753
 ```

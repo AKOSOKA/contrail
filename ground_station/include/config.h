@@ -38,6 +38,7 @@
 // ---- Timing ----
 static const uint32_t SCREEN_INTERVAL_MS   = 250;
 static const uint32_t STATUS_INTERVAL_MS   = 1000;  // $LNK line on USB serial
+static const uint32_t HEADER_INTERVAL_MS   = 5000;  // $HDR line naming the $TLM fields
 static const uint32_t ACK_INTERVAL_MS      = 1000;  // uplink ACK to the logger, sent right after a telemetry packet
 static const uint32_t DIVERSITY_WINDOW_MS  = 20;    // wait this long for the other radio's copy of a packet
 // Link is "up" while a valid packet arrived within 3x the measured packet

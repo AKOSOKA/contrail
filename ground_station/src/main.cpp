@@ -62,7 +62,7 @@ static float avgIntervalMs = 0;     // smoothed time between valid packets
 static uint32_t rxOk = 0, rxLost = 0, rxBad = 0, acksTx = 0;
 static uint32_t lastAckMs = 0;
 
-static uint32_t lastScreenMs = 0, lastStatusMs = 0;
+static uint32_t lastScreenMs = 0, lastStatusMs = 0, lastHeaderMs = 0;
 static uint8_t page = 0;
 static bool buttonWasDown = false;
 static uint32_t buttonChangeMs = 0;
@@ -228,6 +228,13 @@ static void sendStatus() {
     line.send();
 }
 
+static void sendHeader() {
+    SerialLine line("HDR");
+    line.addText("TLM,ant,rssi,snr,rssi_b,snr_b");
+    line.addText(TELEMETRY_FIELD_NAMES);
+    line.send();
+}
+
 // ---------------------------------------------------------------- display
 
 static void formatUptime(char *out, size_t n, uint32_t ms) {
@@ -316,6 +323,8 @@ void setup() {
     u8g2.begin();
 
     initRadios();
+    sendHeader();
+    lastHeaderMs = millis();
 }
 
 void loop() {
@@ -325,6 +334,10 @@ void loop() {
     if (now - lastStatusMs >= STATUS_INTERVAL_MS) {
         lastStatusMs = now;
         sendStatus();
+    }
+    if (now - lastHeaderMs >= HEADER_INTERVAL_MS) {
+        lastHeaderMs = now;
+        sendHeader();
     }
     pollButton();
     if (now - lastScreenMs >= SCREEN_INTERVAL_MS) {
