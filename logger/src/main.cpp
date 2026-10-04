@@ -31,9 +31,14 @@ volatile bool reqApplySettings = false;
 static FlightEstimator est;
 
 // IMU calibration written by the calibration firmware (calibration/, NVS namespace "rlcal").
-// The LSM6DSO32 part only applies if it was taken at the ranges this firmware runs.
+// The LSM6 part only applies if it was taken at the ranges the detected IMU runs at.
 static CalData cal;
+static bool haveCal = false;
 static bool lsmCalOk = false;
+
+static bool lsmCalMatches() {
+    return haveCal && cal.lsm_acc_fs_g == sensors.imuAccFsG && cal.lsm_gyro_fs_dps == sensors.imuGyroFsDps;
+}
 
 // ---------------------------------------------------------------- logging policy
 
@@ -109,6 +114,19 @@ static void logBoot() {
 // ---------------------------------------------------------------- sensor task
 
 static int16_t c16(float v) { return (int16_t)constrain(lroundf(v), -32768L, 32767L); }
+
+// Re-evaluated whenever the IMU is (re)detected, since its range depends on the chip found.
+static void updateLsmCal() {
+    bool ok = lsmCalMatches();
+    if (haveCal && sensors.imu.present && !ok)
+        Serial.printf("IMU calibration was taken at +-%u g / %u dps, %s runs +-%u g / %u dps: LSM calibration ignored\n",
+                      cal.lsm_acc_fs_g, cal.lsm_gyro_fs_dps, sensors.imuName, sensors.imuAccFsG, sensors.imuGyroFsDps);
+    lsmCalOk = ok;
+    portENTER_CRITICAL(&gLock);
+    app.calLsm = ok && cal.lsm_acc.valid;
+    app.calGyro = ok && cal.gyro_valid;
+    portEXIT_CRITICAL(&gLock);
+}
 
 static void sensorTask(void *) {
     est.begin(settings.flight, onFlightEvent, nullptr);
@@ -225,7 +243,11 @@ static void sensorTask(void *) {
             portEXIT_CRITICAL(&gLock);
         }
 
-        if (tick % SENSOR_HZ == 0 && !est.inFlight()) sensors.reprobe();
+        if (tick % SENSOR_HZ == 0 && !est.inFlight()) {
+            bool hadImu = sensors.imu.present;
+            sensors.reprobe();
+            if (!hadImu && sensors.imu.present) updateLsmCal();
+        }
     }
 }
 
@@ -327,20 +349,19 @@ void setup() {
     delay(100);
 
     settingsLoad();
-    bool haveCal = calLoad(cal);
-    lsmCalOk = haveCal && cal.lsm_acc_fs_g == 32 && cal.lsm_gyro_fs_dps == 2000;
+    haveCal = calLoad(cal);
     if (!haveCal) Serial.println("No IMU calibration stored (run the calibration firmware): using nominal sensitivities");
-    else if (!lsmCalOk) Serial.printf("IMU calibration was taken at +-%u g / %u dps, flight runs +-32 g / 2000 dps: LSM6DSO32 calibration ignored\n", cal.lsm_acc_fs_g, cal.lsm_gyro_fs_dps);
-    else Serial.printf("IMU calibration loaded: LSM accel %s, gyro bias %s, ADXL %s\n", cal.lsm_acc.valid ? "yes" : "no", cal.gyro_valid ? "yes" : "no", cal.adxl.valid ? "yes" : "no");
+    else Serial.printf("IMU calibration stored (+-%u g / %u dps): LSM accel %s, gyro bias %s, ADXL %s\n", cal.lsm_acc_fs_g,
+                       cal.lsm_gyro_fs_dps, cal.lsm_acc.valid ? "yes" : "no", cal.gyro_valid ? "yes" : "no",
+                       cal.adxl.valid ? "yes" : "no");
     portENTER_CRITICAL(&gLock);
-    app.calLsm = lsmCalOk && cal.lsm_acc.valid;
-    app.calGyro = lsmCalOk && cal.gyro_valid;
-    app.calAdxl = cal.adxl.valid;
+    app.calAdxl = haveCal && cal.adxl.valid;
     portEXIT_CRITICAL(&gLock);
     displayBegin();
     flightLog.begin();
-    if (loggingWanted()) logBoot();
     sensors.begin();
+    updateLsmCal();
+    if (loggingWanted()) logBoot();
     gnssBegin();
     telemetryBegin(settings.freq_mhz, linkIdFromPhrase(settings.link_phrase));
     portalStart();
@@ -349,6 +370,13 @@ void setup() {
     xTaskCreatePinnedToCore(writerTask, "logwriter", 4096, nullptr, 1, nullptr, 1);
     xTaskCreatePinnedToCore(commsTask, "comms", 8192, nullptr, 3, nullptr, 0);
     Serial.println("Type 'help' for console commands");
+}
+
+static String whoText(int16_t w) {
+    if (w < 0) return "no answer";
+    char b[24];
+    snprintf(b, sizeof(b), "WHO_AM_I 0x%02X", w);
+    return b;
 }
 
 static void printStatus() {
@@ -361,10 +389,13 @@ static void printStatus() {
     Serial.printf("link %s  tx %lu (err %lu)  acks %lu  gs hears %d dBm\n", a.link.up ? "UP" : "DOWN",
                   (unsigned long)a.link.txCount, (unsigned long)a.link.txErrors, (unsigned long)a.link.acks, a.link.gsRssi);
     const SensorHealth *hs[] = {&a.hBaro, &a.hImu, &a.hHighg};
-    const char *names[] = {"BMP280", "LSM6DSO32", "ADXL375"};
+    const char *names[] = {"BMP280", sensors.imuName, "ADXL375"};
     for (int i = 0; i < 3; i++)
-        Serial.printf("%-9s %s reads %lu errors %lu max gap %.1f ms\n", names[i], hs[i]->present ? "present" : "MISSING",
+        Serial.printf("%-15s %s reads %lu errors %lu max gap %.1f ms\n", names[i], hs[i]->present ? "present" : "MISSING",
                       (unsigned long)hs[i]->reads, (unsigned long)hs[i]->errors, hs[i]->maxGapUs / 1000.0);
+    Serial.printf("IMU probe: 0x6A %s, 0x6B %s; running +-%u g / %u dps, calibration %s\n",
+                  whoText(sensors.imuWho[0]).c_str(), whoText(sensors.imuWho[1]).c_str(), sensors.imuAccFsG,
+                  sensors.imuGyroFsDps, lsmCalOk ? "applied" : "not applied");
     Serial.printf("log %lu/%lu KB  dropped %lu  write errors %lu  battery %.2f V  clips %lu  baro rejects %lu\n",
                   (unsigned long)(flightLog.usedBytes() / 1024), (unsigned long)(flightLog.capacity() / 1024),
                   (unsigned long)flightLog.dropped(), (unsigned long)flightLog.writeErrors(), a.battV,
@@ -383,12 +414,15 @@ void loop() {
             Serial.println("status  - sensors, estimator, link, log\n"
                            "dump    - print the flight log as CSV\n"
                            "erase   - erase the flight log\n"
+                           "i2c     - scan the sensor bus\n"
                            "recal   - restart pad calibration (keep still 10 s)");
         } else if (cmd == "status") {
             printStatus();
         } else if (cmd == "dump" && !flying) {
             uint32_t n = flightLog.exportCsv(Serial);
             Serial.printf("# %lu records\n", (unsigned long)n);
+        } else if (cmd == "i2c" && !flying) {
+            sensors.scanBus(Serial);
         } else if (cmd == "erase" && !flying) {
             flightLog.requestErase();
             Serial.println("erasing...");

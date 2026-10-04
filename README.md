@@ -19,14 +19,14 @@ See `RocketLoggerV2.md` for the full system design and `docs/CALIBRATION.md` for
 
 ## Logger firmware
 
-Sensors on one I2C bus (SDA 46, SCL 45, 400 kHz), auto-detected at either address: BMP280, LSM6DSO32 (±32 g, 2000 dps), ADXL375. Missing sensors are re-probed every second on the ground. IMU calibration comes from the `calibration/` firmware (NVS); without it nominal sensitivities are used.
+Sensors on one I2C bus (SDA 46, SCL 45, 400 kHz), auto-detected at either address: BMP280, LSM6DSO32 (±32 g, 2000 dps; an LSM6DS3/DS3TR-C/DSL/DSR is also accepted and runs at ±16 g, with calibration only applied if it was taken at that range), ADXL375. Boot output lists every I2C address that answers. Missing sensors are re-probed every second on the ground. IMU calibration comes from the `calibration/` firmware (NVS); without it nominal sensitivities are used.
 
 | Core | Task | Does |
 |---|---|---|
 | 1 | sensors (high priority) | 500 Hz IMU + high-g, 25 Hz baro (x16 oversampling, IIR 16) → estimator → log records |
 | 1 | log writer (low priority) | RAM ring buffer → flash, so a slow write never delays a sample |
 | 0 | comms | GNSS, LoRa telemetry (10 Hz) + listening for ground-station ACKs, TFT, WiFi portal |
-| – | `loop()` | USB console: `status`, `dump` (log as CSV), `erase`, `recal` |
+| – | `loop()` | USB console: `status`, `i2c` (bus scan + IMU WHO_AM_I), `dump` (log as CSV), `erase`, `recal` |
 
 Flight logic (`flight_core`):
 - **Calibration → Ready** after 10 s of stillness: gyro bias residual, ground pressure and starting attitude come from that window; ground pressure keeps tracking weather drift on the pad.

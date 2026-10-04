@@ -34,6 +34,7 @@ void Sensors::markOk(SensorHealth &h) {
 void Sensors::begin() {
     Wire.begin(I2C_SDA, I2C_SCL, I2C_HZ);
     Wire.setTimeOut(5);
+    scanBus(Serial);
     initImu();
     initHighG();
     initBaro();
@@ -52,23 +53,54 @@ void Sensors::reprobe() {
 #define LSM_CTRL2_G   0x11
 #define LSM_CTRL3_C   0x12
 #define LSM_OUT_TEMP  0x20
-static const float LSM_ACC_G_PER_LSB = 0.000976f;    // +-32 g
-static const float LSM_GYRO_DPS_PER_LSB = 0.070f;    // 2000 dps
+static const float LSM_GYRO_DPS_PER_LSB = 0.070f;    // 2000 dps on every family member
+
+// The LSM6 family shares the register map we use (CTRL1/2/3, OUT_TEMP..OUTZ_XL), and
+// CTRL1_XL = 0x74 means 833 Hz with FS code 01 everywhere. What code 01 means differs:
+// +-32 g on the LSM6DSO32, +-16 g on the others. WHO_AM_I 0x6C is shared by the LSM6DSO32
+// and LSM6DSO/DSOX; this board is specified with the DSO32, so 0x6C is taken as +-32 g.
+struct LsmChip { uint8_t who; const char *name; uint8_t accFsG; float gPerLsb; float tempLsbPerC; };
+static const LsmChip LSM_CHIPS[] = {
+    {0x6C, "LSM6DSO32", 32, 0.000976f, 256.0f},
+    {0x6A, "LSM6DS3TR-C/DSL", 16, 0.000488f, 256.0f},
+    {0x69, "LSM6DS3", 16, 0.000488f, 16.0f},
+    {0x6B, "LSM6DSR/ISM330", 16, 0.000488f, 256.0f},
+};
 
 bool Sensors::initImu() {
     const uint8_t addrs[] = {0x6A, 0x6B};
-    for (uint8_t a : addrs) {
-        uint8_t id = 0;
-        if (!readReg(a, LSM_WHO_AM_I, id) || id != 0x6C) continue;
-        writeReg(a, LSM_CTRL3_C, 0x01);          // software reset
+    for (int i = 0; i < 2; i++) {
+        uint8_t a = addrs[i], id = 0;
+        bool acked = false;
+        for (int attempt = 0; attempt < 3 && !acked; attempt++) acked = readReg(a, LSM_WHO_AM_I, id);
+        int16_t seen = acked ? id : -1;
+        if (seen != imuWho[i]) {   // print only when the answer changes, the probe repeats every second
+            imuWho[i] = seen;
+            if (acked) Serial.printf("IMU probe 0x%02X: WHO_AM_I 0x%02X\n", a, id);
+            else Serial.printf("IMU probe 0x%02X: no answer\n", a);
+        }
+        if (!acked) continue;
+        const LsmChip *chip = nullptr;
+        for (const LsmChip &c : LSM_CHIPS) if (c.who == id) chip = &c;
+        if (!chip) continue;
+        writeReg(a, LSM_CTRL3_C, 0x01);           // software reset
         delay(10);
         bool ok = writeReg(a, LSM_CTRL3_C, 0x44)  // BDU + register auto-increment
-               && writeReg(a, LSM_CTRL1_XL, 0x74) // 833 Hz, +-32 g
+               && writeReg(a, LSM_CTRL1_XL, 0x74) // 833 Hz, FS code 01 (+-32 g DSO32, +-16 g others)
                && writeReg(a, LSM_CTRL2_G, 0x7C); // 833 Hz, 2000 dps
-        if (!ok) continue;
-        imu.present = true;
+        uint8_t check = 0;
+        if (!ok || !readReg(a, LSM_CTRL1_XL, check) || check != 0x74) {
+            Serial.printf("%s at 0x%02X did not take its configuration\n", chip->name, a);
+            continue;
+        }
+        imuName = chip->name;
+        imuAccFsG = chip->accFsG;
+        imuGyroFsDps = 2000;
+        imuGPerLsb_ = chip->gPerLsb;
+        imuTempLsbPerC_ = chip->tempLsbPerC;
         imu.addr = a;
-        Serial.printf("LSM6DSO32 found at 0x%02X\n", a);
+        imu.present = true;
+        Serial.printf("%s found at 0x%02X (+-%u g, 2000 dps)\n", chip->name, a, chip->accFsG);
         return true;
     }
     return false;
@@ -80,15 +112,29 @@ bool Sensors::readImu(ImuRaw &out) {
     if (!readRegs(imu.addr, LSM_OUT_TEMP, b, sizeof(b))) { imu.errors++; return false; }
     int16_t v[7];
     for (int i = 0; i < 7; i++) v[i] = (int16_t)(b[2 * i] | (b[2 * i + 1] << 8));
-    out.tempC = 25.0f + v[0] / 256.0f;
+    out.tempC = 25.0f + v[0] / imuTempLsbPerC_;
     out.gx = v[1] * LSM_GYRO_DPS_PER_LSB;
     out.gy = v[2] * LSM_GYRO_DPS_PER_LSB;
     out.gz = v[3] * LSM_GYRO_DPS_PER_LSB;
-    out.ax = v[4] * LSM_ACC_G_PER_LSB;
-    out.ay = v[5] * LSM_ACC_G_PER_LSB;
-    out.az = v[6] * LSM_ACC_G_PER_LSB;
+    out.ax = v[4] * imuGPerLsb_;
+    out.ay = v[5] * imuGPerLsb_;
+    out.az = v[6] * imuGPerLsb_;
     markOk(imu);
     return true;
+}
+
+void Sensors::scanBus(Print &out) {
+    out.print("I2C devices:");
+    int n = 0;
+    for (uint8_t a = 0x08; a < 0x78; a++) {
+        Wire.beginTransmission(a);
+        if (Wire.endTransmission() == 0) { out.printf(" 0x%02X", a); n++; }
+    }
+    out.println(n ? "" : " none (check wiring / power)");
+    for (int i = 0; i < 2; i++) {
+        uint8_t id = 0;
+        if (readReg(0x6A + i, LSM_WHO_AM_I, id)) out.printf("  0x%02X WHO_AM_I = 0x%02X\n", 0x6A + i, id);
+    }
 }
 
 // ---------------------------------------------------------------- ADXL375

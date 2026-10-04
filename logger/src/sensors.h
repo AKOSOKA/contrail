@@ -1,8 +1,10 @@
 // Register-level drivers for the I2C sensor stack (RocketLoggerV2.md 2.1 / 3.3):
-// BMP280 barometer, LSM6DSO32 IMU (+-32 g / 2000 dps) and ADXL375 (+-200 g).
+// BMP280 barometer, LSM6DSO32 IMU (+-32 g / 2000 dps; other LSM6 family chips at +-16 g)
+// and ADXL375 (+-200 g).
 // Each sensor keeps health counters for the screen and the portal (3.3, 3.9).
 #pragma once
 #include <stdint.h>
+#include <Print.h>
 
 struct SensorHealth {
     bool     present = false;
@@ -28,13 +30,23 @@ public:
     bool readHighG(HighGRaw &out);
     bool readBaro(BaroRaw &out);
 
+    // Print every I2C address that answers plus the LSM6 WHO_AM_I (boot and the `i2c` command).
+    void scanBus(Print &out);
+
     SensorHealth imu, highg, baro;
+    const char *imuName = "LSM6DSO32";
+    uint8_t  imuAccFsG = 32;        // range the detected IMU runs at
+    uint16_t imuGyroFsDps = 2000;
+    int16_t  imuWho[2] = {-2, -2};  // last WHO_AM_I seen at 0x6A / 0x6B, -1 = no answer
 
 private:
     bool initImu();
     bool initHighG();
     bool initBaro();
     void markOk(SensorHealth &h);
+
+    float imuGPerLsb_ = 0.000976f;
+    float imuTempLsbPerC_ = 256.0f;
 
     // BMP280 trimming
     uint16_t T1_ = 0, P1_ = 0;
