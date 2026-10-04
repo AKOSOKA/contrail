@@ -324,6 +324,7 @@ ignored, and the board needs recalibrating. Version 2 added the ADXL375 scale-ma
 
 | Symptom | Likely cause / fix |
 |---|---|
+| Scan says the IMU is an LSM6DS3 / LSM6DS3TR-C, not an LSM6DSO32 | `scan` prints the IMU's WHO_AM_I: 0x6C is an LSM6DSO32, 0x69 or 0x6A is an LSM6DS3-family chip. The tool still works with those, but they have no ±32 g range, so they run at ±16 g. The flight firmware expects ±32 g and will ignore a ±16 g calibration until it supports these chips |
 | Sensor `MISSING` on scan | Wiring, power or pull-ups. `scan` lists every address that answers. Expected addresses are LSM6DSO32 0x6A/0x6B, ADXL375 0x53/0x1D, BMP280 0x76/0x77. Nothing at all means SDA/SCL are swapped, there are no pull-ups, or the sensors are unpowered |
 | `accel6` never starts capturing | The board isn't still enough (desk vibration, fan, hand on it), or it isn't flat enough for a face to read over 0.8 g |
 | `accel6` keeps rejecting a face | Something moves during the 6 s capture. Use a heavier block, or put a folded towel under the desk surface's vibration source |

@@ -239,7 +239,13 @@ static void cmdScan() {
         if (!i2cProbe(a)) continue;
         found++;
         const char *what = "?";
-        if (a == 0x6A || a == 0x6B) what = "LSM6DSO32?";
+        char idBuf[48];
+        if (a == 0x6A || a == 0x6B) {
+            uint8_t id = lsmWhoAmI(a);
+            snprintf(idBuf, sizeof(idBuf), "LSM6DSxx? WHO_AM_I=0x%02X%s", id,
+                     id == 0x6C ? " (LSM6DSO32)" : id == 0x69 ? " (LSM6DS3)" : id == 0x6A ? " (LSM6DS3TR-C/DSL)" : " (unknown)");
+            what = idBuf;
+        }
         else if (a == 0x53 || a == 0x1D) what = "ADXL375?";
         else if (a == 0x76 || a == 0x77) what = "BMP280?";
         Serial.printf("  0x%02X  %s\n", a, what);
@@ -248,8 +254,12 @@ static void cmdScan() {
     lsm.begin(cal.lsm_acc_fs_g, cal.lsm_gyro_fs_dps, SAMPLE_HZ);
     adxl.begin(SAMPLE_HZ);
     bmp.begin();
-    Serial.printf("LSM6DSO32 %s", lsm.present() ? "OK" : "MISSING");
-    if (lsm.present()) Serial.printf(" @0x%02X (+-%u g, +-%u dps)", lsm.addr, lsm.accFsG, lsm.gyroFsDps);
+    Serial.printf("IMU       %s", lsm.present() ? "OK" : "MISSING");
+    if (lsm.present()) {
+        Serial.printf(" %s @0x%02X (+-%u g, +-%u dps)", lsm.chipName(), lsm.addr, lsm.accFsG, lsm.gyroFsDps);
+        if (!lsm.isDso32())
+            Serial.printf("\n          note: this is not an LSM6DSO32. It has no +-32 g range, so it runs at +-%u g", lsm.accFsG);
+    }
     Serial.printf("\nADXL375   %s", adxl.present() ? "OK" : "MISSING");
     if (adxl.present()) Serial.printf(" @0x%02X", adxl.addr);
     Serial.printf("\nBMP280    %s", bmp.present() ? "OK" : "MISSING");
@@ -414,6 +424,7 @@ static void cmdAdxlScale(float secs) {
     Serial.printf("\nADXL375 scale match: for %.0f s, shake the board firmly back and forth in straight lines,\n"
                   "along each of its axes in turn (2-20 g; a sharp wrist shake is about right).\n"
                   "Don't twist or swing it in an arc: rotation is rejected. Press Enter to stop early.\n", secs);
+    const float maxG = min(SCALE_MAX_G, lsm.accFsG * 0.875f);   // stay below the IMU's clip
     lsm.setOdr(SCALE_ODR_HZ);
     adxl.setOdr(800);
 
@@ -450,7 +461,7 @@ static void cmdAdxlScale(float secs) {
         float lm = mag3(L);
         peak = max(peak, lm);
         if (rate > SCALE_MAX_DPS) { rotated++; continue; }
-        if (lm < SCALE_MIN_G || lm > SCALE_MAX_G) { outOfRange++; continue; }
+        if (lm < SCALE_MIN_G || lm > maxG) { outOfRange++; continue; }
 
         // weighted least squares on s^2, each block normalised so it counts as a relative error
         double w = 1.0 / ((double)lm * lm);
@@ -478,7 +489,7 @@ static void cmdAdxlScale(float secs) {
 
     Serial.printf("  %lu blocks: %lu usable, %lu rotating too fast, %lu outside %.0f-%.0f g. Peak %.1f g\n",
                   (unsigned long)blocks, (unsigned long)used, (unsigned long)rotated, (unsigned long)outOfRange,
-                  SCALE_MIN_G, SCALE_MAX_G, peak);
+                  SCALE_MIN_G, maxG, peak);
     Serial.printf("  usable blocks dominated by each ADXL axis: X %lu, Y %lu, Z %lu (need %d each)\n",
                   (unsigned long)axisHits[0], (unsigned long)axisHits[1], (unsigned long)axisHits[2], SCALE_MIN_BLOCKS);
     bool enough = true;
@@ -804,11 +815,12 @@ static void cmdDump() {
 
 static void cmdFs(int g, int dps) {
     if (!(g == 4 || g == 8 || g == 16 || g == 32) || !(dps == 250 || dps == 500 || dps == 1000 || dps == 2000)) {
-        Serial.println("usage: fs <4|8|16|32> <250|500|1000|2000>");
+        Serial.println("usage: fs <4|8|16|32> <250|500|1000|2000>  (LSM6DS3-family chips: 4|8|16)");
         return;
     }
     lsm.begin(g, dps, SAMPLE_HZ);
-    Serial.printf("LSM6DSO32 now at +-%d g, +-%d dps. Use the same ranges as the flight firmware, then re-run accel6 and gyro.\n", g, dps);
+    g = lsm.accFsG;
+    Serial.printf("IMU now at +-%d g, +-%d dps. Use the same ranges as the flight firmware, then re-run accel6 and gyro.\n", g, dps);
     if (g != cal.lsm_acc_fs_g || dps != cal.lsm_gyro_fs_dps)
         Serial.println("Stored calibration was taken at different ranges.");
 }

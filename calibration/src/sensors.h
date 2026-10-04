@@ -21,7 +21,8 @@ bool i2cProbe(uint8_t addr);
 bool i2cWrite8(uint8_t addr, uint8_t reg, uint8_t val);
 bool i2cRead(uint8_t addr, uint8_t reg, uint8_t *buf, size_t n);
 
-// ---- LSM6DSO32 (6-axis IMU) ----
+// ---- LSM6DSO32 (6-axis IMU); also accepts LSM6DS3-family chips with the same register map ----
+uint8_t lsmWhoAmI(uint8_t addr);
 struct LsmSample {
     float acc[3];   // g
     float gyro[3];  // deg/s
@@ -35,6 +36,9 @@ public:
     bool dataReady();
     bool read(LsmSample &s);
     uint8_t addr = 0;
+    uint8_t whoAmI = 0;          // 0x6C LSM6DSO32; 0x69 / 0x6A are LSM6DS3-family chips (max +-16 g)
+    bool isDso32() const { return whoAmI == 0x6C; }
+    const char *chipName() const { return whoAmI == 0x6C ? "LSM6DSO32" : whoAmI == 0x69 ? "LSM6DS3" : "LSM6DS3TR-C/DSL"; }
     uint8_t accFsG = 32;
     uint16_t gyroFsDps = 2000;
     bool present() const { return addr != 0; }

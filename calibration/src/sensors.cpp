@@ -72,18 +72,36 @@ static uint8_t lsmOdrCode(uint16_t hz) {
     return 0xA;
 }
 
+uint8_t lsmWhoAmI(uint8_t a) { return read8(a, LSM_WHO_AM_I); }
+
+// WHO_AM_I values of the ST 6-axis IMUs that share this register map.
+// 0x6C: LSM6DSO32 (also LSM6DSO / DSOX). 0x69: LSM6DS3. 0x6A: LSM6DS3TR-C / LSM6DSL.
+// The LSM6DS3 family encodes the accel range differently and tops out at +-16 g.
+static bool lsmKnownId(uint8_t id) { return id == 0x6C || id == 0x69 || id == 0x6A; }
+
 bool Lsm6dso32::begin(uint8_t fsG, uint16_t fsDps, uint16_t odrHz) {
     addr = 0;
-    for (uint8_t a : {0x6A, 0x6B})
-        if (i2cProbe(a) && read8(a, LSM_WHO_AM_I) == 0x6C) addr = a;
+    for (uint8_t a : {0x6A, 0x6B}) {
+        if (!i2cProbe(a)) continue;
+        uint8_t id = lsmWhoAmI(a);
+        if (lsmKnownId(id)) { addr = a; whoAmI = id; }
+    }
     if (!addr) return false;
 
     uint8_t fsBits;
-    switch (fsG) {
-        case 4:  fsBits = 0; accLsbG = 0.000122f; break;
-        case 8:  fsBits = 2; accLsbG = 0.000244f; break;
-        case 16: fsBits = 3; accLsbG = 0.000488f; break;
-        default: fsG = 32; fsBits = 1; accLsbG = 0.000976f; break;
+    if (isDso32()) {
+        switch (fsG) {
+            case 4:  fsBits = 0; accLsbG = 0.000122f; break;
+            case 8:  fsBits = 2; accLsbG = 0.000244f; break;
+            case 16: fsBits = 3; accLsbG = 0.000488f; break;
+            default: fsG = 32; fsBits = 1; accLsbG = 0.000976f; break;
+        }
+    } else {
+        switch (fsG) {                            // LSM6DS3 family: 00=2g 01=16g 10=4g 11=8g
+            case 4:  fsBits = 2; accLsbG = 0.000122f; break;
+            case 8:  fsBits = 3; accLsbG = 0.000244f; break;
+            default: fsG = 16; fsBits = 1; accLsbG = 0.000488f; break;   // no 32 g range on these
+        }
     }
     uint8_t gBits;
     switch (fsDps) {
@@ -115,7 +133,7 @@ bool Lsm6dso32::dataReady() { return (read8(addr, LSM_STATUS) & 0x03) == 0x03; }
 bool Lsm6dso32::read(LsmSample &s) {
     uint8_t b[14];                                // temp, gyro xyz, accel xyz
     if (!i2cRead(addr, LSM_OUT_TEMP, b, sizeof(b))) return false;
-    s.temp_c = 25.0f + le16(b) / 256.0f;
+    s.temp_c = 25.0f + le16(b) / (whoAmI == 0x69 ? 16.0f : 256.0f);
     for (int i = 0; i < 3; i++) {
         s.gyro[i] = le16(b + 2 + 2 * i) * gyroLsbDps;
         s.acc[i] = le16(b + 8 + 2 * i) * accLsbG;
