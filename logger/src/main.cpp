@@ -40,7 +40,13 @@ SX1262 radio = new Module(LORA_NSS, LORA_DIO1, LORA_RST, LORA_BUSY);
 HardwareSerial gnssSerial(1);
 TinyGPSPlus gps;
 SPIClass tftSPI(HSPI);                                    // second hardware SPI bus, LoRa keeps the default one
-Adafruit_ST7735 tft(&tftSPI, TFT_CS, TFT_DC, TFT_RST);
+// setColRowStart() is protected in the library; re-export it so we can set the 160x80 RAM offset.
+class TftPanel : public Adafruit_ST7735 {
+public:
+    using Adafruit_ST7735::Adafruit_ST7735;
+    using Adafruit_ST77xx::setColRowStart;
+};
+TftPanel tft(&tftSPI, TFT_CS, TFT_DC, TFT_RST);
 
 static uint16_t txSeq = 0;
 static uint32_t txCount = 0;
