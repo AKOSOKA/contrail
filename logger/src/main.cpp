@@ -137,7 +137,7 @@ void setup() {
 
     tftSPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
     tft.initR(INITR_MINI160x80);   // white background / garbled edge rows? try INITR_MINI160x80_PLUGIN
-    // tft.invertDisplay(true);    // uncomment if colours still look inverted
+    tft.invertDisplay(true);       // this panel shows inverted colours otherwise (white background)
     tft.setRotation(1);
     tft.fillScreen(TFT_BG);
     tft.setTextSize(TFT_TEXT_SIZE);
