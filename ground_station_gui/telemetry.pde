@@ -222,7 +222,10 @@ void applyPacket(HashMap<String, Double> p, int nowMs) {
   if (nState != state) {
     if (state >= 0 && nState >= 0) console("State " + stateName(state) + " -> " + stateName(nState) + "  (logger t=" + formatUptime(nUp) + ")");
     stateSinceMs = nUp;
-    if (nState == ST_BOOST) launchUptimeMs = nUp;
+    if (nState == ST_BOOST) {   // peaks from pad handling (knocks register on the 800 Hz high-g sensor) don't count
+      launchUptimeMs = nUp;
+      resetPeaks();
+    }
     if (nState >= 0 && nState <= ST_READY) launchUptimeMs = -1;
     state = nState;
   }
@@ -278,6 +281,10 @@ void clearHistory() {
   altKfHist.clear(); altBaroHist.clear(); altGnssHist.clear();
   velHist.clear(); accelHist.clear();
   rssiHist.clear(); snrHist.clear(); rssiBHist.clear();
+  resetPeaks();
+}
+
+void resetPeaks() {
   maxAltM = Float.NaN; maxVelMs = Float.NaN; maxAccelMs2 = Float.NaN;
 }
 
