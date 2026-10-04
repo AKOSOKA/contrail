@@ -8,6 +8,7 @@
 // provided it runs the sensor at the same full-scale range (check the *_fs fields).
 //
 //   accel_cal = M * accel_raw + b        (M row-major 3x3, b 3x1; fixes bias, scale and axis skew)
+//   For the ADXL375, M and b also include the scale match against the LSM6DSO32 when adxl_scale_valid.
 //   gyro_cal  = gyro_raw - gyro_bias
 //
 // To use from the logger: add "-I ../calibration/include" to build_flags, then
@@ -20,7 +21,7 @@
 #define CAL_NVS_NAMESPACE "rlcal"
 #define CAL_NVS_KEY       "data"
 #define CAL_MAGIC         0x524C4341u   // "RLCA"
-#define CAL_VERSION       1
+#define CAL_VERSION       2   // 2: added ADXL375 scale-match fields
 
 struct AccelCal {
     uint8_t valid;       // 1 once a 6-position fit has been saved
@@ -44,6 +45,12 @@ struct CalData {
     float    gyro_bias_dps[3];
     float    gyro_noise_dps[3]; // standard deviation seen during the bias capture
     float    gyro_temp_c;       // LSM6DSO32 die temperature during the bias capture
+
+    // ADXL375 scale matched against the LSM6DSO32 under motion ("adxlscale" command).
+    // Already folded into adxl.M / adxl.b, kept here as a record. Cleared when accel6 re-fits the ADXL375.
+    uint8_t  adxl_scale_valid;
+    float    adxl_scale[3];     // per-axis factor applied on top of the 6-position fit
+    float    adxl_scale_rms;    // RMS relative |a| mismatch vs the LSM6DSO32 after the fit
 };
 
 static inline void calIdentity(AccelCal &a) {

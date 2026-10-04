@@ -15,7 +15,7 @@ An all-in-one hobby rocketry flight computer using IMUs, barometric pressure dat
 
 `packet.h` is duplicated in `logger/include` and `ground_station/include`; keep the two copies identical. Packet version 2 (flight state, Kalman, sensors) also moved the radio to 500 kHz bandwidth, so **reflash the logger and the ground station together**.
 The ground station's USB serial output (read by the GUI) is specified in `ground_station/SERIAL_PROTOCOL.md`.
-See `RocketLoggerV2.md` for the full system design.
+See `RocketLoggerV2.md` for the full system design and `docs/CALIBRATION.md` for sensor calibration.
 
 ## Logger firmware
 

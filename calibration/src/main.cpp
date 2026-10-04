@@ -45,6 +45,14 @@ static const float    FACE_MIN_G       = 0.8f;   // dominant axis must read at l
 static const float    ACCEL6_CAPTURE_S = 6.0f;   // capture per orientation (after a 1 s settle window)
 static const float    LSM_PASS_G       = 0.01f;  // 6-pos validation: within 1% of +-1 g
 static const float    ADXL_PASS_G      = 0.05f;  // ADXL375 validation tolerance (~1 LSB)
+// ADXL375 scale match against the LSM6DSO32 (adxlscale)
+static const uint16_t SCALE_ODR_HZ     = 833;    // both sensors near 800 Hz so their filters roughly match
+static const int      SCALE_BLOCK      = 8;      // average 8 samples (~100 Hz) to cut ADXL quantisation noise
+static const float    SCALE_MIN_G      = 2.0f;   // ignore blocks below this: 1 g is only ~20 ADXL counts
+static const float    SCALE_MAX_G      = 28.0f;  // stay clear of the LSM6DSO32's 32 g clip
+static const float    SCALE_MAX_DPS    = 90.0f;  // rotation makes the two chips feel different accelerations
+static const int      SCALE_MIN_BLOCKS = 40;     // usable blocks needed per axis
+static const float    SCALE_PASS_RMS   = 0.03f;  // max RMS relative |a| mismatch after the fit
 
 Lsm6dso32 lsm;
 Adxl375 adxl;
@@ -125,25 +133,25 @@ static void faceTruth(int face, float t[3]) {
     t[face / 2] = (face % 2 == 0) ? 1.0f : -1.0f;
 }
 
-// Solve the 4x4 system A x = y in place (Gaussian elimination, partial pivoting)
-static bool solve4(double A[4][4], double y[4], double x[4]) {
-    for (int c = 0; c < 4; c++) {
+// Solve the n x n (n <= 4) system A x = y in place (Gaussian elimination, partial pivoting)
+static bool solveN(double A[4][4], double y[4], double x[4], int n = 4) {
+    for (int c = 0; c < n; c++) {
         int p = c;
-        for (int r = c + 1; r < 4; r++) if (fabs(A[r][c]) > fabs(A[p][c])) p = r;
+        for (int r = c + 1; r < n; r++) if (fabs(A[r][c]) > fabs(A[p][c])) p = r;
         if (fabs(A[p][c]) < 1e-12) return false;
         if (p != c) {
-            for (int k = 0; k < 4; k++) { double t = A[c][k]; A[c][k] = A[p][k]; A[p][k] = t; }
+            for (int k = 0; k < n; k++) { double t = A[c][k]; A[c][k] = A[p][k]; A[p][k] = t; }
             double t = y[c]; y[c] = y[p]; y[p] = t;
         }
-        for (int r = c + 1; r < 4; r++) {
+        for (int r = c + 1; r < n; r++) {
             double f = A[r][c] / A[c][c];
-            for (int k = c; k < 4; k++) A[r][k] -= f * A[c][k];
+            for (int k = c; k < n; k++) A[r][k] -= f * A[c][k];
             y[r] -= f * y[c];
         }
     }
-    for (int r = 3; r >= 0; r--) {
+    for (int r = n - 1; r >= 0; r--) {
         double s = y[r];
-        for (int k = r + 1; k < 4; k++) s -= A[r][k] * x[k];
+        for (int k = r + 1; k < n; k++) s -= A[r][k] * x[k];
         x[r] = s / A[r][r];
     }
     return true;
@@ -166,7 +174,7 @@ static bool fitAccel(const FaceSet &fs, AccelCal &out) {
             double row[4] = {fs.mean[f][0], fs.mean[f][1], fs.mean[f][2], 1.0};
             for (int i = 0; i < 4; i++) y[i] += row[i] * t[axis];
         }
-        if (!solve4(A, y, x)) return false;
+        if (!solveN(A, y, x)) return false;
         for (int j = 0; j < 3; j++) out.M[axis * 3 + j] = x[j];
         out.b[axis] = x[3];
     }
@@ -212,6 +220,7 @@ static void cmdHelp() {
         "\nRocket logger calibration tool. Press Enter to abort a running procedure.\n"
         "  scan                 I2C scan and sensor ID check\n"
         "  accel6               guided 6-position accel calibration (LSM6DSO32 + ADXL375)\n"
+        "  adxlscale [s]        match ADXL375 scale to the LSM6DSO32 while you shake the board (default 40 s)\n"
         "  gyro [s]             gyro bias capture, board motionless (default 30 s)\n"
         "  baro [s]             barometer ground pressure / noise / drift test (default 60 s)\n"
         "  verify [s]           check stored calibration in the current pose (default 3 s)\n"
@@ -375,6 +384,8 @@ static void cmdAccel6() {
             Serial.printf("  ADXL375: worst error %.4f g -> %s\n", worst, ok ? "PASS" : "FAIL");
             c.valid = 1;
             cal.adxl = c;
+            if (cal.adxl_scale_valid) Serial.println("  (ADXL375 scale match cleared by the new fit: run 'adxlscale' again)");
+            cal.adxl_scale_valid = 0;
             pass &= ok;
         }
     }
@@ -387,6 +398,133 @@ static void cmdAccel6() {
         Serial.println("Validation failed, so nothing was saved. Re-run 'accel6' on a steadier surface, or 'save' to keep it anyway.");
         screen("ACCEL 6-POS", "FAIL", "NOT SAVED", "SEE SERIAL", "");
     }
+}
+
+// ADXL375 scale match (see docs/CALIBRATION.md). The 6-position fit pins the ADXL375 offset well,
+// but at 1 g it only sees ~20 counts, so its scale is rough. Here both accelerometers are read
+// together while the board is shaken in straight lines, and per-axis ADXL scale factors s are
+// fitted so its magnitude matches the (finely calibrated) LSM6DSO32 magnitude:
+//     |a_lsm|^2 = sx^2 hx^2 + sy^2 hy^2 + sz^2 hz^2      (h = ADXL after its 6-position fit)
+// That is linear in s^2 and needs no knowledge of how the two chips are oriented relative to
+// each other. The result is folded into the stored ADXL matrix: M' = diag(s) M, b' = diag(s) b.
+static void cmdAdxlScale(float secs) {
+    if (!lsm.present() || !adxl.present()) { Serial.println("Needs both the LSM6DSO32 and the ADXL375 (run 'scan')."); return; }
+    if (!cal.lsm_acc.valid || !cal.adxl.valid) { Serial.println("Run 'accel6' first: this builds on both 6-position fits."); return; }
+    if (secs < 10) secs = 10;
+    Serial.printf("\nADXL375 scale match: for %.0f s, shake the board firmly back and forth in straight lines,\n"
+                  "along each of its axes in turn (2-20 g; a sharp wrist shake is about right).\n"
+                  "Don't twist or swing it in an arc: rotation is rejected. Press Enter to stop early.\n", secs);
+    lsm.setOdr(SCALE_ODR_HZ);
+    adxl.setOdr(800);
+
+    double AtA[4][4] = {{0}}, Aty[4] = {0};
+    // keep blocks for the residual check (40 s at ~104 blocks/s)
+    static float keepH[4200][3], keepL[4200];
+    uint32_t used = 0, kept = 0, blocks = 0, rotated = 0, outOfRange = 0;
+    uint32_t axisHits[3] = {0, 0, 0};
+    float peak = 0;
+    float sumH[3] = {0, 0, 0}, sumL[3] = {0, 0, 0}, maxRate = 0;
+    int inBlock = 0;
+    uint32_t start = millis(), lastScreen = 0;
+
+    while (millis() - start < secs * 1000) {
+        if (abortRequested()) break;
+        waitForSample();
+        ImuSample s;
+        readImu(s);
+        float l[3], h[3];
+        calApplyAccel(cal.lsm_acc, s.lsm.acc, l);
+        calApplyAccel(cal.adxl, s.adxl, h);
+        for (int i = 0; i < 3; i++) { sumL[i] += l[i]; sumH[i] += h[i]; }
+        float g[3];
+        calApplyGyro(cal, s.lsm.gyro, g);
+        maxRate = max(maxRate, mag3(g));
+        if (++inBlock < SCALE_BLOCK) continue;
+
+        float L[3], H[3];
+        for (int i = 0; i < 3; i++) { L[i] = sumL[i] / SCALE_BLOCK; H[i] = sumH[i] / SCALE_BLOCK; sumL[i] = sumH[i] = 0; }
+        float rate = maxRate;
+        inBlock = 0;
+        maxRate = 0;
+        blocks++;
+        float lm = mag3(L);
+        peak = max(peak, lm);
+        if (rate > SCALE_MAX_DPS) { rotated++; continue; }
+        if (lm < SCALE_MIN_G || lm > SCALE_MAX_G) { outOfRange++; continue; }
+
+        // weighted least squares on s^2, each block normalised so it counts as a relative error
+        double w = 1.0 / ((double)lm * lm);
+        double row[3] = {H[0] * H[0] * w, H[1] * H[1] * w, H[2] * H[2] * w};
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 3; j++) AtA[i][j] += row[i] * row[j];
+            Aty[i] += row[i] * 1.0;          // target |L|^2 * w = 1
+        }
+        used++;
+        float hm2 = H[0] * H[0] + H[1] * H[1] + H[2] * H[2];
+        for (int i = 0; i < 3; i++) if (H[i] * H[i] > 0.5f * hm2) axisHits[i]++;
+        if (kept < sizeof(keepL) / sizeof(keepL[0])) { memcpy(keepH[kept], H, sizeof(H)); keepL[kept] = lm; kept++; }
+
+        if (millis() - lastScreen > 250) {
+            lastScreen = millis();
+            char l1[20], l2[20], l3[20];
+            snprintf(l1, sizeof(l1), "X%lu Y%lu Z%lu", (unsigned long)axisHits[0], (unsigned long)axisHits[1], (unsigned long)axisHits[2]);
+            snprintf(l2, sizeof(l2), "PEAK %.1fg", peak);
+            snprintf(l3, sizeof(l3), "%lus LEFT", (unsigned long)(secs - (millis() - start) / 1000));
+            screen("ADXL SCALE", "SHAKE AXES", l1, l2, l3);
+        }
+    }
+    lsm.setOdr(SAMPLE_HZ);
+    adxl.setOdr(SAMPLE_HZ);
+
+    Serial.printf("  %lu blocks: %lu usable, %lu rotating too fast, %lu outside %.0f-%.0f g. Peak %.1f g\n",
+                  (unsigned long)blocks, (unsigned long)used, (unsigned long)rotated, (unsigned long)outOfRange,
+                  SCALE_MIN_G, SCALE_MAX_G, peak);
+    Serial.printf("  usable blocks dominated by each ADXL axis: X %lu, Y %lu, Z %lu (need %d each)\n",
+                  (unsigned long)axisHits[0], (unsigned long)axisHits[1], (unsigned long)axisHits[2], SCALE_MIN_BLOCKS);
+    bool enough = true;
+    for (int i = 0; i < 3; i++) if (axisHits[i] < (uint32_t)SCALE_MIN_BLOCKS) {
+        Serial.printf("  not enough shaking along ADXL %c\n", "XYZ"[i]);
+        enough = false;
+    }
+    double q[4];
+    if (!enough || !solveN(AtA, Aty, q, 3) || q[0] <= 0 || q[1] <= 0 || q[2] <= 0) {
+        Serial.println("  FAIL: not enough usable motion on every axis, nothing saved. Run it again with harder straight shakes.");
+        screen("ADXL SCALE", "FAIL", "SHAKE MORE", "", "");
+        return;
+    }
+    float sc[3] = {(float)sqrt(q[0]), (float)sqrt(q[1]), (float)sqrt(q[2])};
+    double before = 0, after = 0;
+    for (uint32_t k = 0; k < kept; k++) {
+        float hs[3] = {keepH[k][0] * sc[0], keepH[k][1] * sc[1], keepH[k][2] * sc[2]};
+        double eb = mag3(keepH[k]) / keepL[k] - 1, ea = mag3(hs) / keepL[k] - 1;
+        before += eb * eb;
+        after += ea * ea;
+    }
+    before = sqrt(before / kept);
+    after = sqrt(after / kept);
+    Serial.printf("  scale factors x%.4f  y%.4f  z%.4f\n", sc[0], sc[1], sc[2]);
+    Serial.printf("  RMS |a| mismatch vs LSM6DSO32: %.2f%% before, %.2f%% after\n", 100 * before, 100 * after);
+    bool sane = true;
+    for (float f : sc) if (f < 0.85f || f > 1.15f) sane = false;
+    if (!sane) Serial.println("  a factor is outside 0.85-1.15, which is beyond the ADXL375 datasheet tolerance: check mounting / wiring");
+    bool ok = sane && after < SCALE_PASS_RMS;
+    if (!ok) {
+        Serial.printf("  FAIL (limit %.0f%% RMS): nothing saved.\n", 100 * SCALE_PASS_RMS);
+        screen("ADXL SCALE", "FAIL", "NOT SAVED", "SEE SERIAL", "");
+        return;
+    }
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) cal.adxl.M[i * 3 + j] *= sc[i];
+        cal.adxl.b[i] *= sc[i];
+        cal.adxl_scale[i] = sc[i];
+    }
+    cal.adxl_scale_valid = 1;
+    cal.adxl_scale_rms = after;
+    Serial.println("  PASS: folded into the ADXL375 calibration.");
+    saveCal();
+    char l1[20];
+    snprintf(l1, sizeof(l1), "ERR %.1f%%", 100 * after);
+    screen("ADXL SCALE", "PASS", l1, "SAVED", "");
 }
 
 static void cmdGyro(float secs) {
@@ -635,6 +773,11 @@ static void cmdShow() {
                       cal.gyro_noise_dps[2], cal.gyro_temp_c);
     else
         Serial.println("  gyro bias: not calibrated");
+    if (cal.adxl_scale_valid)
+        Serial.printf("  ADXL375 scale matched to LSM6DSO32: x%.4f x%.4f x%.4f (rms mismatch %.2f%%)\n", cal.adxl_scale[0],
+                      cal.adxl_scale[1], cal.adxl_scale[2], 100 * cal.adxl_scale_rms);
+    else
+        Serial.println("  ADXL375 scale match: not done (6-position scale only)");
 
     auto jsonAccel = [](const char *key, const AccelCal &a) {
         Serial.printf("\"%s\":{\"valid\":%d,\"M\":[", key, a.valid);
@@ -645,8 +788,10 @@ static void cmdShow() {
     jsonAccel("lsm_acc", cal.lsm_acc);
     Serial.print(",");
     jsonAccel("adxl", cal.adxl);
-    Serial.printf(",\"gyro\":{\"valid\":%d,\"bias_dps\":[%.5f,%.5f,%.5f],\"temp_c\":%.2f}}\n", cal.gyro_valid,
+    Serial.printf(",\"gyro\":{\"valid\":%d,\"bias_dps\":[%.5f,%.5f,%.5f],\"temp_c\":%.2f}", cal.gyro_valid,
                   cal.gyro_bias_dps[0], cal.gyro_bias_dps[1], cal.gyro_bias_dps[2], cal.gyro_temp_c);
+    Serial.printf(",\"adxl_scale\":{\"valid\":%d,\"scale\":[%.5f,%.5f,%.5f],\"rms\":%.5f}}\n", cal.adxl_scale_valid,
+                  cal.adxl_scale[0], cal.adxl_scale[1], cal.adxl_scale[2], cal.adxl_scale_rms);
 }
 
 static void cmdDump() {
@@ -671,7 +816,8 @@ static void cmdFs(int g, int dps) {
 static void idleScreen() {
     char l1[16], l2[16], l3[16];
     snprintf(l1, sizeof(l1), "IMU%c HG%c BA%c", lsm.present() ? '+' : '-', adxl.present() ? '+' : '-', bmp.present() ? '+' : '-');
-    snprintf(l2, sizeof(l2), "ACC %s %s", cal.lsm_acc.valid ? "OK" : "--", cal.adxl.valid ? "OK" : "--");
+    snprintf(l2, sizeof(l2), "ACC %s %s%s", cal.lsm_acc.valid ? "OK" : "--", cal.adxl.valid ? "OK" : "--",
+             cal.adxl_scale_valid ? "+S" : "");
     snprintf(l3, sizeof(l3), "GYRO %s", cal.gyro_valid ? "OK" : "--");
     screen("CAL MODE", l1, l2, l3, "SERIAL:help");
 }
@@ -683,6 +829,7 @@ static void handleLine(char *line) {
     if (!strcmp(cmd, "help") || !strcmp(cmd, "?")) cmdHelp();
     else if (!strcmp(cmd, "scan")) cmdScan();
     else if (!strcmp(cmd, "accel6")) cmdAccel6();
+    else if (!strcmp(cmd, "adxlscale")) cmdAdxlScale(a1 ? atof(a1) : 40);
     else if (!strcmp(cmd, "gyro")) cmdGyro(a1 ? atof(a1) : 30);
     else if (!strcmp(cmd, "baro")) cmdBaro(a1 ? atof(a1) : 60);
     else if (!strcmp(cmd, "verify")) cmdVerify(a1 ? atof(a1) : 3);
