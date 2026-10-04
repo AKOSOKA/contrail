@@ -112,12 +112,15 @@ void handleLine(String line, int nowMs) {
     if (!headerFromBoard || !join(h, ",").equals(join(fields, ","))) console("TLM fields from board: " + join(h, " "));
     fields = h;
     headerFromBoard = true;
+    warnedNoHeader = false;
   } else if (type.equals("TLM")) {
+    // Extra trailing values (a logger packet newer than the last $HDR) are ignored until the
+    // next $HDR names them.
     String[] vals = split(rest, ',');
-    if (!headerFromBoard && vals.length != fields.length) {
-      if (!warnedNoHeader) console("Waiting for the field list ($HDR) from the ground station");
+    if (vals.length > fields.length) {
+      if (!warnedNoHeader) console("TLM has " + (vals.length - fields.length) + " unnamed extra fields, waiting for $HDR");
       warnedNoHeader = true;
-      return;
+      vals = subset(vals, 0, fields.length);
     }
     handleValues(fields, vals, line, nowMs);
   } else if (type.equals("LNK")) {
