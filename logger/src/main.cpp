@@ -23,15 +23,14 @@
 #define GNSS_RX    33          // ESP32 RX  <- UC6580 TX
 #define GNSS_TX    34          // ESP32 TX  -> UC6580 RX
 #define GNSS_BAUD  115200
-#define VGNSS_CTRL 3           // LOW = GNSS power on
 
 #define TFT_CS     38
 #define TFT_RST    39
 #define TFT_DC     40
 #define TFT_SCLK   41
 #define TFT_MOSI   42
-#define TFT_LED_K  21          // backlight
-#define VTFT_CTRL  2           // LOW = TFT power on
+#define TFT_LED_K  21          // backlight, HIGH = on
+#define VEXT_CTRL  3           // HIGH = Vext on (LDO enable); Vext powers both the TFT and the GNSS
 // -------------------------------------------------------------------------------------------
 
 static const uint32_t TX_INTERVAL_MS = 1000;
@@ -40,7 +39,8 @@ static const uint32_t SCREEN_INTERVAL_MS = 250;
 SX1262 radio = new Module(LORA_NSS, LORA_DIO1, LORA_RST, LORA_BUSY);
 HardwareSerial gnssSerial(1);
 TinyGPSPlus gps;
-Adafruit_ST7735 tft(TFT_CS, TFT_DC, TFT_MOSI, TFT_SCLK, TFT_RST);   // software SPI, LoRa keeps hardware SPI
+SPIClass tftSPI(HSPI);                                    // second hardware SPI bus, LoRa keeps the default one
+Adafruit_ST7735 tft(&tftSPI, TFT_CS, TFT_DC, TFT_RST);
 
 static uint16_t txSeq = 0;
 static uint32_t txCount = 0;
@@ -123,15 +123,14 @@ void setup() {
     delay(500);
     Serial.println("Rocket logger starting");
 
-    pinMode(VTFT_CTRL, OUTPUT);
-    digitalWrite(VTFT_CTRL, LOW);
+    pinMode(VEXT_CTRL, OUTPUT);
+    digitalWrite(VEXT_CTRL, HIGH);
     pinMode(TFT_LED_K, OUTPUT);
     digitalWrite(TFT_LED_K, HIGH);
-    pinMode(VGNSS_CTRL, OUTPUT);
-    digitalWrite(VGNSS_CTRL, LOW);
     delay(100);
 
-    tft.initR(INITR_MINI160x80_PLUGIN);   // if colours look inverted, try INITR_MINI160x80
+    tftSPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
+    tft.initR(INITR_MINI160x80);          // if colours look inverted, try INITR_MINI160x80_PLUGIN
     tft.setRotation(1);
     tft.fillScreen(ST77XX_BLACK);
     tft.setTextSize(1);
