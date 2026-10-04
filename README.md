@@ -7,6 +7,8 @@ An all-in-one hobby rocketry flight computer using IMUs, barometric pressure dat
 |---|---|---|
 | `logger/` | Rocket data logger firmware (Heltec Wireless Tracker) | PlatformIO |
 | `ground_station/` | Ground station LoRa-to-USB bridge firmware (Heltec WiFi LoRa 32 V3) | PlatformIO |
+| `calibration/` | Calibration and bench-test firmware for the logger board (IMU/gyro calibration, baro and I2C tests) | PlatformIO |
+| `tools/` | Host-side helper scripts (offline IMU calibration fit) | Python 3 + numpy |
 | `ground_station_gui/` | Laptop GUI | Processing (open the folder via File > Open) |
 
 `packet.h` is duplicated in `logger/include` and `ground_station/include`; keep the two copies identical.

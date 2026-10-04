@@ -1,0 +1,750 @@
+// Rocket logger calibration and bench-test firmware (Heltec Wireless Tracker).
+// Flash this instead of the flight firmware, open a serial monitor at 115200 and type "help".
+// Results are saved to NVS (see include/cal_store.h) where the flight firmware can load them.
+//
+// Implements the non-flight procedures from RocketLoggerV2.md:
+//   3.3  I2C bus budget check (measured read times, intervals, errors)
+//   3.4  6-position accelerometer calibration (LSM6DSO32 + ADXL375) with stationarity gate,
+//        gyro bias capture, barometer ground-pressure / noise / drift bench test
+//   8.1-2 static verification of the stored calibration
+
+#include <Arduino.h>
+#include <stdarg.h>
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7735.h>
+#include "sensors.h"
+#include "cal_store.h"
+
+// ---- Display (same wiring/setup as logger/src/main.cpp) ----
+#define TFT_CS     38
+#define TFT_RST    39
+#define TFT_DC     40
+#define TFT_SCLK   41
+#define TFT_MOSI   42
+#define TFT_LED_K  21
+#define VEXT_CTRL  3
+#define TFT_TEAL   ((uint16_t)(((200 >> 3) << 11) | ((204 >> 2) << 5) | (0 >> 3)))
+#define TFT_BG     0x0000
+#define TFT_COLS   13
+
+class TftPanel : public Adafruit_ST7735 {
+public:
+    using Adafruit_ST7735::Adafruit_ST7735;
+    using Adafruit_ST77xx::setColRowStart;
+};
+SPIClass tftSPI(HSPI);
+TftPanel tft(&tftSPI, TFT_CS, TFT_DC, TFT_RST);
+
+// ---- Procedure tuning ----
+static const uint16_t SAMPLE_HZ        = 104;    // LSM6DSO32 ODR used for calibration captures
+static const float    STILL_GYRO_DPS   = 1.0f;   // max per-axis gyro std dev while "still"
+static const float    STILL_LSM_G      = 0.02f;  // max per-axis LSM accel std dev while "still"
+static const float    STILL_ADXL_G     = 0.25f;  // ADXL375 is ~49 mg/LSB, so a much looser gate
+static const float    FACE_MIN_G       = 0.8f;   // dominant axis must read at least this to count as a face
+static const float    ACCEL6_CAPTURE_S = 6.0f;   // capture per orientation (after a 1 s settle window)
+static const float    LSM_PASS_G       = 0.01f;  // 6-pos validation: within 1% of +-1 g
+static const float    ADXL_PASS_G      = 0.05f;  // ADXL375 validation tolerance (~1 LSB)
+
+Lsm6dso32 lsm;
+Adxl375 adxl;
+Bmp280 bmp;
+CalData cal;
+
+static const char *FACE_NAME[6] = {"+X", "-X", "+Y", "-Y", "+Z", "-Z"};
+
+// Last 6-position capture, kept for "dump"
+struct FaceSet {
+    bool done[6];
+    float mean[6][3];
+    int count() const { int n = 0; for (bool d : done) n += d; return n; }
+};
+static FaceSet lsmFaces, adxlFaces;
+
+// ---------------------------------------------------------------------------
+// Helpers
+
+// Running mean / variance (Welford) for a 3-axis signal
+struct Stats3 {
+    uint32_t n = 0;
+    double mean[3] = {0, 0, 0}, m2[3] = {0, 0, 0};
+    void reset() { *this = Stats3(); }
+    void add(const float v[3]) {
+        n++;
+        for (int i = 0; i < 3; i++) {
+            double d = v[i] - mean[i];
+            mean[i] += d / n;
+            m2[i] += d * (v[i] - mean[i]);
+        }
+    }
+    float sd(int i) const { return n > 1 ? sqrt(m2[i] / (n - 1)) : 0; }
+    float maxSd() const { return max(sd(0), max(sd(1), sd(2))); }
+    void meanf(float out[3]) const { for (int i = 0; i < 3; i++) out[i] = mean[i]; }
+};
+
+static void screen(const char *l0, const char *l1 = "", const char *l2 = "", const char *l3 = "", const char *l4 = "") {
+    const char *rows[5] = {l0, l1, l2, l3, l4};
+    tft.setTextColor(TFT_TEAL, TFT_BG);
+    for (int r = 0; r < 5; r++) {
+        char padded[TFT_COLS + 1];
+        snprintf(padded, sizeof(padded), "%-*.*s", TFT_COLS, TFT_COLS, rows[r]);
+        tft.setCursor(0, r * 16);
+        tft.print(padded);
+    }
+}
+
+// Any input on the serial monitor (e.g. Enter) aborts a running procedure
+static bool abortRequested() {
+    if (!Serial.available()) return false;
+    while (Serial.available()) Serial.read();
+    Serial.println("\n** aborted **");
+    return true;
+}
+
+static void waitForSample() {
+    if (lsm.present()) {
+        uint32_t t0 = millis();
+        while (!lsm.dataReady() && millis() - t0 < 50) delayMicroseconds(200);
+    } else {
+        delay(1000 / SAMPLE_HZ);
+    }
+}
+
+static float mag3(const float v[3]) { return sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
+
+// Which face points up: index into FACE_NAME, or -1 if no axis is clearly vertical
+static int dominantFace(const float a[3]) {
+    int ax = 0;
+    for (int i = 1; i < 3; i++) if (fabsf(a[i]) > fabsf(a[ax])) ax = i;
+    if (fabsf(a[ax]) < FACE_MIN_G) return -1;
+    return ax * 2 + (a[ax] < 0 ? 1 : 0);
+}
+
+static void faceTruth(int face, float t[3]) {
+    t[0] = t[1] = t[2] = 0;
+    t[face / 2] = (face % 2 == 0) ? 1.0f : -1.0f;
+}
+
+// Solve the 4x4 system A x = y in place (Gaussian elimination, partial pivoting)
+static bool solve4(double A[4][4], double y[4], double x[4]) {
+    for (int c = 0; c < 4; c++) {
+        int p = c;
+        for (int r = c + 1; r < 4; r++) if (fabs(A[r][c]) > fabs(A[p][c])) p = r;
+        if (fabs(A[p][c]) < 1e-12) return false;
+        if (p != c) {
+            for (int k = 0; k < 4; k++) { double t = A[c][k]; A[c][k] = A[p][k]; A[p][k] = t; }
+            double t = y[c]; y[c] = y[p]; y[p] = t;
+        }
+        for (int r = c + 1; r < 4; r++) {
+            double f = A[r][c] / A[c][c];
+            for (int k = c; k < 4; k++) A[r][k] -= f * A[c][k];
+            y[r] -= f * y[c];
+        }
+    }
+    for (int r = 3; r >= 0; r--) {
+        double s = y[r];
+        for (int k = r + 1; k < 4; k++) s -= A[r][k] * x[k];
+        x[r] = s / A[r][r];
+    }
+    return true;
+}
+
+// Least-squares fit of accel_cal = M * raw + b from the 6 face means (RocketLoggerV2.md 3.4 step 4).
+// Each output axis is fitted independently against the known +-1 g truth vectors.
+static bool fitAccel(const FaceSet &fs, AccelCal &out) {
+    double AtA[4][4] = {{0}};
+    for (int f = 0; f < 6; f++) {
+        double row[4] = {fs.mean[f][0], fs.mean[f][1], fs.mean[f][2], 1.0};
+        for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) AtA[i][j] += row[i] * row[j];
+    }
+    for (int axis = 0; axis < 3; axis++) {
+        double A[4][4], y[4] = {0}, x[4];
+        memcpy(A, AtA, sizeof(A));
+        for (int f = 0; f < 6; f++) {
+            float t[3];
+            faceTruth(f, t);
+            double row[4] = {fs.mean[f][0], fs.mean[f][1], fs.mean[f][2], 1.0};
+            for (int i = 0; i < 4; i++) y[i] += row[i] * t[axis];
+        }
+        if (!solve4(A, y, x)) return false;
+        for (int j = 0; j < 3; j++) out.M[axis * 3 + j] = x[j];
+        out.b[axis] = x[3];
+    }
+    return true;
+}
+
+// Apply a fit to the 6 captures; print per-face errors and return the worst component error.
+static float validateAccel(const char *name, const FaceSet &fs, AccelCal &c) {
+    float worst = 0, sumSq = 0;
+    Serial.printf("  %s check (calibrated reading per face, target +-1 g):\n", name);
+    for (int f = 0; f < 6; f++) {
+        float cal3[3], t[3];
+        calApplyAccel(c, fs.mean[f], cal3);
+        faceTruth(f, t);
+        float err = 0;
+        for (int i = 0; i < 3; i++) err = max(err, fabsf(cal3[i] - t[i]));
+        float m = mag3(cal3);
+        sumSq += (m - 1) * (m - 1);
+        worst = max(worst, err);
+        Serial.printf("    %s up: raw [%+.4f %+.4f %+.4f]  cal [%+.4f %+.4f %+.4f]  |a|=%.4f  max err %.4f g\n",
+                      FACE_NAME[f], fs.mean[f][0], fs.mean[f][1], fs.mean[f][2], cal3[0], cal3[1], cal3[2], m, err);
+    }
+    c.rms_err_g = sqrtf(sumSq / 6);
+    return worst;
+}
+
+static void printAccelCal(const char *name, const AccelCal &a) {
+    if (!a.valid) { Serial.printf("  %s accel: not calibrated\n", name); return; }
+    Serial.printf("  %s accel (rms |a| error %.4f g):\n", name, a.rms_err_g);
+    for (int i = 0; i < 3; i++)
+        Serial.printf("    [%+.5f %+.5f %+.5f] * raw + %+.5f\n", a.M[i * 3], a.M[i * 3 + 1], a.M[i * 3 + 2], a.b[i]);
+}
+
+static void saveCal() {
+    Serial.println(calSave(cal) ? "Saved to NVS." : "!! NVS save FAILED");
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+
+static void cmdHelp() {
+    Serial.println(
+        "\nRocket logger calibration tool. Press Enter to abort a running procedure.\n"
+        "  scan                 I2C scan and sensor ID check\n"
+        "  accel6               guided 6-position accel calibration (LSM6DSO32 + ADXL375)\n"
+        "  gyro [s]             gyro bias capture, board motionless (default 30 s)\n"
+        "  baro [s]             barometer ground pressure / noise / drift test (default 60 s)\n"
+        "  verify [s]           check stored calibration in the current pose (default 3 s)\n"
+        "  live                 stream raw + calibrated sensor values at 10 Hz\n"
+        "  bus [s] [lsm] [adxl] [bmp]  I2C load test at given rates in Hz (default 5 s, 833 800 100)\n"
+        "  fs <g> <dps>         set LSM6DSO32 ranges (4/8/16/32 g, 250/500/1000/2000 dps)\n"
+        "  show                 print stored calibration (also as JSON)\n"
+        "  dump                 print the last accel6 face averages as CSV (for tools/imu_cal_fit.py)\n"
+        "  save | clear         write calibration to NVS / erase it");
+}
+
+static void cmdScan() {
+    Serial.printf("I2C scan on SDA %d / SCL %d:\n", I2C_SDA, I2C_SCL);
+    int found = 0;
+    for (uint8_t a = 0x08; a < 0x78; a++) {
+        if (!i2cProbe(a)) continue;
+        found++;
+        const char *what = "?";
+        if (a == 0x6A || a == 0x6B) what = "LSM6DSO32?";
+        else if (a == 0x53 || a == 0x1D) what = "ADXL375?";
+        else if (a == 0x76 || a == 0x77) what = "BMP280?";
+        Serial.printf("  0x%02X  %s\n", a, what);
+    }
+    if (!found) Serial.println("  nothing found - check wiring, power and pull-ups");
+    lsm.begin(cal.lsm_acc_fs_g, cal.lsm_gyro_fs_dps, SAMPLE_HZ);
+    adxl.begin(SAMPLE_HZ);
+    bmp.begin();
+    Serial.printf("LSM6DSO32 %s", lsm.present() ? "OK" : "MISSING");
+    if (lsm.present()) Serial.printf(" @0x%02X (+-%u g, +-%u dps)", lsm.addr, lsm.accFsG, lsm.gyroFsDps);
+    Serial.printf("\nADXL375   %s", adxl.present() ? "OK" : "MISSING");
+    if (adxl.present()) Serial.printf(" @0x%02X", adxl.addr);
+    Serial.printf("\nBMP280    %s", bmp.present() ? "OK" : "MISSING");
+    if (bmp.present()) Serial.printf(" @0x%02X%s", bmp.addr, bmp.chipId == 0x60 ? " (BME280)" : "");
+    Serial.println();
+}
+
+// Sample all IMU channels once
+struct ImuSample {
+    LsmSample lsm;
+    float adxl[3];
+};
+static void readImu(ImuSample &s) {
+    memset(&s, 0, sizeof(s));
+    if (lsm.present()) lsm.read(s.lsm);
+    if (adxl.present()) adxl.read(s.adxl);
+}
+
+static void cmdAccel6() {
+    if (!lsm.present() && !adxl.present()) { Serial.println("No accelerometers found (run 'scan')."); return; }
+    memset(&lsmFaces, 0, sizeof(lsmFaces));
+    memset(&adxlFaces, 0, sizeof(adxlFaces));
+    Serial.println(
+        "\n6-position accelerometer calibration.\n"
+        "Rest the board on a flat, level surface with each face pointing up in turn (+X, -X, +Y, -Y, +Z, -Z).\n"
+        "Any order works: it captures automatically once the board is still on a face it hasn't seen.\n"
+        "Don't hold it by hand. A jig or a square block gives the best result.");
+
+    const uint32_t settleN = SAMPLE_HZ;                         // 1 s still window before capture
+    const uint32_t captureN = (uint32_t)(ACCEL6_CAPTURE_S * SAMPLE_HZ);
+    Stats3 g, a, h;                                             // gyro, LSM accel, ADXL accel
+    bool capturing = false;
+    int lastPrompt = -2;
+    int lsmTarget = 0, adxlTarget = 0;
+
+    auto allDone = [&]() {
+        return (!lsm.present() || lsmFaces.count() == 6) && (!adxl.present() || adxlFaces.count() == 6);
+    };
+
+    while (!allDone()) {
+        if (abortRequested()) return;
+        waitForSample();
+        ImuSample s;
+        readImu(s);
+        g.add(s.lsm.gyro);
+        a.add(s.lsm.acc);
+        h.add(s.adxl);
+
+        if (!capturing) {
+            if (g.n < settleN) continue;
+            float am[3], hm[3];
+            a.meanf(am);
+            h.meanf(hm);
+            int lf = lsm.present() ? dominantFace(am) : -1;
+            int hf = adxl.present() ? dominantFace(hm) : -1;
+            bool still = (!lsm.present() || (g.maxSd() < STILL_GYRO_DPS && a.maxSd() < STILL_LSM_G)) &&
+                         (!adxl.present() || h.maxSd() < STILL_ADXL_G);
+            bool newFace = (lf >= 0 && !lsmFaces.done[lf]) || (hf >= 0 && !adxlFaces.done[hf]);
+            int shown = lsm.present() ? lf : hf;
+            if (still && newFace) {
+                capturing = true;
+                lsmTarget = lf;
+                adxlTarget = hf;
+                Serial.printf("  %s up: capturing %.0f s, keep still...\n", FACE_NAME[shown], ACCEL6_CAPTURE_S);
+                char l1[16];
+                snprintf(l1, sizeof(l1), "%s UP", FACE_NAME[shown]);
+                screen("ACCEL 6-POS", l1, "CAPTURING", "KEEP STILL", "");
+            } else if (shown != lastPrompt) {
+                lastPrompt = shown;
+                char todo[16] = "";
+                const FaceSet &fs = lsm.present() ? lsmFaces : adxlFaces;
+                for (int f = 0; f < 6; f++) if (!fs.done[f]) strncat(todo, FACE_NAME[f], sizeof(todo) - strlen(todo) - 1);
+                Serial.printf("  waiting: still on a new face. Remaining: %s\n", todo);
+                char l2[20];
+                snprintf(l2, sizeof(l2), "DONE %d/6", fs.count());
+                screen("ACCEL 6-POS", "TURN TO NEXT", l2, "TODO:", todo);
+            }
+            g.reset(); a.reset(); h.reset();
+            continue;
+        }
+
+        if (g.n < captureN) continue;
+        capturing = false;
+        lastPrompt = -2;
+        float am[3], hm[3];
+        a.meanf(am);
+        h.meanf(hm);
+        bool lsmOk = !lsm.present() || (g.maxSd() < STILL_GYRO_DPS && a.maxSd() < STILL_LSM_G && dominantFace(am) == lsmTarget);
+        bool adxlOk = !adxl.present() || (h.maxSd() < STILL_ADXL_G && dominantFace(hm) == adxlTarget);
+        if (!lsmOk || !adxlOk) {
+            Serial.printf("  rejected: moved during capture (gyro sd %.2f dps, accel sd %.4f g, adxl sd %.3f g). Try again.\n",
+                          g.maxSd(), a.maxSd(), h.maxSd());
+        } else {
+            if (lsm.present() && lsmTarget >= 0 && !lsmFaces.done[lsmTarget]) {
+                lsmFaces.done[lsmTarget] = true;
+                memcpy(lsmFaces.mean[lsmTarget], am, sizeof(am));
+                Serial.printf("  LSM6DSO32 %s: [%+.4f %+.4f %+.4f] g (sd %.4f)\n", FACE_NAME[lsmTarget], am[0], am[1], am[2], a.maxSd());
+            }
+            if (adxl.present() && adxlTarget >= 0 && !adxlFaces.done[adxlTarget]) {
+                adxlFaces.done[adxlTarget] = true;
+                memcpy(adxlFaces.mean[adxlTarget], hm, sizeof(hm));
+                Serial.printf("  ADXL375   %s: [%+.3f %+.3f %+.3f] g (sd %.3f)\n", FACE_NAME[adxlTarget], hm[0], hm[1], hm[2], h.maxSd());
+            }
+        }
+        g.reset(); a.reset(); h.reset();
+    }
+
+    Serial.println("\nAll faces captured. Fitting...");
+    bool pass = true;
+    if (lsm.present()) {
+        AccelCal c;
+        calIdentity(c);
+        if (!fitAccel(lsmFaces, c)) { Serial.println("  LSM6DSO32 fit failed (degenerate data)"); pass = false; }
+        else {
+            float worst = validateAccel("LSM6DSO32", lsmFaces, c);
+            bool ok = worst < LSM_PASS_G;
+            Serial.printf("  LSM6DSO32: worst error %.4f g -> %s\n", worst, ok ? "PASS" : "FAIL");
+            c.valid = 1;
+            cal.lsm_acc = c;
+            cal.lsm_acc_fs_g = lsm.accFsG;
+            cal.lsm_gyro_fs_dps = lsm.gyroFsDps;
+            pass &= ok;
+        }
+    }
+    if (adxl.present()) {
+        AccelCal c;
+        calIdentity(c);
+        if (!fitAccel(adxlFaces, c)) { Serial.println("  ADXL375 fit failed (degenerate data)"); pass = false; }
+        else {
+            float worst = validateAccel("ADXL375", adxlFaces, c);
+            bool ok = worst < ADXL_PASS_G;
+            Serial.printf("  ADXL375: worst error %.4f g -> %s\n", worst, ok ? "PASS" : "FAIL");
+            c.valid = 1;
+            cal.adxl = c;
+            pass &= ok;
+        }
+    }
+    printAccelCal("LSM6DSO32", cal.lsm_acc);
+    printAccelCal("ADXL375", cal.adxl);
+    if (pass) {
+        saveCal();
+        screen("ACCEL 6-POS", "PASS", "SAVED", "", "");
+    } else {
+        Serial.println("Validation failed, so nothing was saved. Re-run 'accel6' on a steadier surface, or 'save' to keep it anyway.");
+        screen("ACCEL 6-POS", "FAIL", "NOT SAVED", "SEE SERIAL", "");
+    }
+}
+
+static void cmdGyro(float secs) {
+    if (!lsm.present()) { Serial.println("LSM6DSO32 not found (run 'scan')."); return; }
+    if (secs < 5) secs = 5;
+    Serial.printf("\nGyro bias: leave the board completely still for %.0f s...\n", secs);
+    screen("GYRO BIAS", "KEEP STILL", "", "", "");
+    uint32_t n = (uint32_t)(secs * SAMPLE_HZ);
+    Stats3 g, a, first, second;
+    double tempSum = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (abortRequested()) return;
+        waitForSample();
+        LsmSample s;
+        lsm.read(s);
+        g.add(s.gyro);
+        a.add(s.acc);
+        (i < n / 2 ? first : second).add(s.gyro);
+        tempSum += s.temp_c;
+        if (i % SAMPLE_HZ == 0) {
+            char l2[16];
+            snprintf(l2, sizeof(l2), "%lus LEFT", (unsigned long)((n - i) / SAMPLE_HZ));
+            screen("GYRO BIAS", "KEEP STILL", l2, "", "");
+        }
+    }
+    float drift[3];
+    for (int i = 0; i < 3; i++) drift[i] = second.mean[i] - first.mean[i];
+    Serial.printf("  bias  [%+.4f %+.4f %+.4f] dps\n", g.mean[0], g.mean[1], g.mean[2]);
+    Serial.printf("  noise [%.4f %.4f %.4f] dps sd, accel sd %.4f g\n", g.sd(0), g.sd(1), g.sd(2), a.maxSd());
+    Serial.printf("  drift first->second half [%+.4f %+.4f %+.4f] dps, temp %.1f C\n", drift[0], drift[1], drift[2], tempSum / n);
+    if (a.maxSd() > STILL_LSM_G || g.maxSd() > STILL_GYRO_DPS) {
+        Serial.println("  FAIL: board moved during capture, nothing saved.");
+        screen("GYRO BIAS", "FAIL", "MOVED", "", "");
+        return;
+    }
+    cal.gyro_valid = 1;
+    for (int i = 0; i < 3; i++) {
+        cal.gyro_bias_dps[i] = g.mean[i];
+        cal.gyro_noise_dps[i] = g.sd(i);
+    }
+    cal.gyro_temp_c = tempSum / n;
+    cal.lsm_acc_fs_g = lsm.accFsG;
+    cal.lsm_gyro_fs_dps = lsm.gyroFsDps;
+    saveCal();
+    screen("GYRO BIAS", "PASS", "SAVED", "", "");
+}
+
+static void cmdVerify(float secs) {
+    if (secs < 1) secs = 1;
+    Serial.printf("\nVerifying stored calibration over %.0f s (keep still, any orientation)...\n", secs);
+    Stats3 a, h, g;
+    uint32_t n = (uint32_t)(secs * SAMPLE_HZ);
+    for (uint32_t i = 0; i < n; i++) {
+        if (abortRequested()) return;
+        waitForSample();
+        ImuSample s;
+        readImu(s);
+        float c[3];
+        calApplyAccel(cal.lsm_acc, s.lsm.acc, c); a.add(c);
+        calApplyAccel(cal.adxl, s.adxl, c);       h.add(c);
+        calApplyGyro(cal, s.lsm.gyro, c);         g.add(c);
+    }
+    bool all = true;
+    char r1[16] = "", r2[16] = "", r3[16] = "";
+    if (lsm.present()) {
+        float m[3]; a.meanf(m);
+        float e = fabsf(mag3(m) - 1);
+        bool ok = cal.lsm_acc.valid && e < LSM_PASS_G;
+        all &= ok;
+        Serial.printf("  LSM6DSO32 accel [%+.4f %+.4f %+.4f] |a|=%.4f g  %s%s\n", m[0], m[1], m[2], mag3(m),
+                      ok ? "PASS" : "FAIL", cal.lsm_acc.valid ? "" : " (not calibrated)");
+        snprintf(r1, sizeof(r1), "IMU %s", ok ? "OK" : "FAIL");
+        float gm = max(fabs(g.mean[0]), max(fabs(g.mean[1]), fabs(g.mean[2])));
+        bool gok = cal.gyro_valid && gm < 0.3f;
+        all &= gok;
+        Serial.printf("  gyro [%+.3f %+.3f %+.3f] dps  %s%s\n", g.mean[0], g.mean[1], g.mean[2],
+                      gok ? "PASS" : "FAIL", cal.gyro_valid ? "" : " (no bias stored)");
+        snprintf(r3, sizeof(r3), "GYRO %s", gok ? "OK" : "FAIL");
+        if (lsm.accFsG != cal.lsm_acc_fs_g || lsm.gyroFsDps != cal.lsm_gyro_fs_dps)
+            Serial.println("  note: current LSM6DSO32 ranges differ from the ones this calibration was taken at");
+    }
+    if (adxl.present()) {
+        float m[3]; h.meanf(m);
+        float e = fabsf(mag3(m) - 1);
+        bool ok = cal.adxl.valid && e < ADXL_PASS_G;
+        all &= ok;
+        Serial.printf("  ADXL375   accel [%+.3f %+.3f %+.3f] |a|=%.3f g  %s%s\n", m[0], m[1], m[2], mag3(m),
+                      ok ? "PASS" : "FAIL", cal.adxl.valid ? "" : " (not calibrated)");
+        snprintf(r2, sizeof(r2), "HIGH-G %s", ok ? "OK" : "FAIL");
+    }
+    Serial.println(all ? "Verify PASS" : "Verify FAIL");
+    screen("VERIFY", r1, r2, r3, all ? "PASS" : "FAIL");
+}
+
+static void cmdLive() {
+    Serial.println("t_ms,ax,ay,az,gx,gy,gz,cax,cay,caz,cgx,cgy,cgz,hx,hy,hz,chx,chy,chz,p_pa,temp_c  (Enter stops)");
+    uint32_t last = 0;
+    while (!abortRequested()) {
+        if (millis() - last < 100) { delay(2); continue; }
+        last = millis();
+        ImuSample s;
+        readImu(s);
+        float ca[3], cg[3], ch[3], p = 0, t = 0;
+        calApplyAccel(cal.lsm_acc, s.lsm.acc, ca);
+        calApplyGyro(cal, s.lsm.gyro, cg);
+        calApplyAccel(cal.adxl, s.adxl, ch);
+        if (bmp.present()) bmp.read(p, t);
+        Serial.printf("%lu,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.1f,%.2f\n",
+                      (unsigned long)last, s.lsm.acc[0], s.lsm.acc[1], s.lsm.acc[2], s.lsm.gyro[0], s.lsm.gyro[1], s.lsm.gyro[2],
+                      ca[0], ca[1], ca[2], cg[0], cg[1], cg[2], s.adxl[0], s.adxl[1], s.adxl[2], ch[0], ch[1], ch[2], p, t);
+    }
+}
+
+// Barometer bench test (RocketLoggerV2.md 3.4 "Barometer calibration", checklist 8.2)
+static void cmdBaro(float secs) {
+    if (!bmp.present()) { Serial.println("BMP280 not found (run 'scan')."); return; }
+    if (secs < 5) secs = 5;
+    Serial.printf("\nBarometer test: keep the board still and out of drafts for %.0f s...\n", secs);
+    const uint32_t periodMs = 40;                 // ~25 Hz; x16 oversampling gives ~22 Hz new data
+    uint32_t n = (uint32_t)(secs * 1000 / periodMs);
+    // linear regression of pressure against time for drift, plus mean/variance
+    double sumT = 0, sumP = 0, sumTT = 0, sumTP = 0, sumPP = 0, tMin = 1e9, tMax = -1e9, sumTemp = 0;
+    float prev = 0, maxStep = 0;
+    static float buf[1500];                       // keep samples (up to 60 s) for the 3-sigma spike count
+    uint32_t got = 0, start = millis();
+    for (uint32_t i = 0; i < n; i++) {
+        if (abortRequested()) return;
+        while (millis() - start < i * periodMs) delay(1);
+        float p, t;
+        if (!bmp.read(p, t)) continue;
+        double ts = (millis() - start) / 1000.0;
+        sumT += ts; sumP += p; sumTT += ts * ts; sumTP += ts * p; sumPP += (double)p * p;
+        sumTemp += t; tMin = min(tMin, (double)t); tMax = max(tMax, (double)t);
+        if (got) maxStep = max(maxStep, fabsf(p - prev));
+        prev = p;
+        if (got < sizeof(buf) / sizeof(buf[0])) buf[got] = p;
+        got++;
+        if (i % 25 == 0) {
+            char l1[16], l2[16];
+            snprintf(l1, sizeof(l1), "%.1fhPa", p / 100);
+            snprintf(l2, sizeof(l2), "%lus LEFT", (unsigned long)((n - i) * periodMs / 1000));
+            screen("BARO TEST", l1, l2, "", "");
+        }
+    }
+    if (got < 10) { Serial.println("  too few readings"); return; }
+    double mean = sumP / got;
+    double sd = sqrt(max(0.0, (sumPP - got * mean * mean) / (got - 1)));
+    double slope = (got * sumTP - sumT * sumP) / (got * sumTT - sumT * sumT);   // Pa/s
+    uint32_t kept = min(got, (uint32_t)(sizeof(buf) / sizeof(buf[0]))), spikes = 0;
+    for (uint32_t i = 0; i < kept; i++) if (fabs(buf[i] - mean) > 3 * sd) spikes++;
+    float altSd = pressureToAltitude(mean - sd, mean);
+    float altDrift = pressureToAltitude(mean - slope * secs, mean);
+    float altStep = pressureToAltitude(mean - maxStep, mean);
+    Serial.printf("  p0 (ground pressure) %.2f Pa = %.3f hPa over %lu readings\n", mean, mean / 100, (unsigned long)got);
+    Serial.printf("  noise sd %.2f Pa = %.3f m altitude\n", sd, altSd);
+    Serial.printf("  drift %+.3f Pa/min = %+.3f m over the test\n", slope * 60, altDrift);
+    Serial.printf("  largest step between readings %.2f Pa = %.3f m, >3 sigma readings %lu\n", maxStep, altStep, (unsigned long)spikes);
+    Serial.printf("  temperature %.2f C (min %.2f, max %.2f)\n", sumTemp / got, tMin, tMax);
+    bool flat = fabsf(altDrift) < 1.0f && altSd < 0.5f && altStep < 1.0f;
+    Serial.printf("  %s (limits: drift < 1 m, noise < 0.5 m, step < 1 m)\n", flat ? "PASS: flat and stable" : "CHECK: unstable readings");
+    Serial.println("  p0 is measured again by the flight firmware on the pad, so it isn't stored here.");
+    char l1[16], l2[16];
+    snprintf(l1, sizeof(l1), "SD %.2fm", altSd);
+    snprintf(l2, sizeof(l2), "DRIFT %+.1fm", altDrift);
+    screen("BARO TEST", l1, l2, flat ? "PASS" : "CHECK", "");
+}
+
+// I2C bus budget check (RocketLoggerV2.md 3.3): read each sensor on its own schedule and
+// measure what actually happens: read durations, achieved intervals, late reads, errors.
+static void cmdBus(float secs, uint16_t lsmHz, uint16_t adxlHz, uint16_t bmpHz) {
+    if (secs < 1) secs = 1;
+    struct Chan {
+        const char *name; bool on; uint16_t hz; uint8_t bytes;
+        uint32_t period, next, last, reads, errs, late, durSum, durMax, gapMax;   // zeroed by aggregate init
+    } ch[3] = {
+        {"LSM6DSO32", lsm.present() && lsmHz > 0, lsmHz, 14},
+        {"ADXL375", adxl.present() && adxlHz > 0, adxlHz, 6},
+        {"BMP280", bmp.present() && bmpHz > 0, bmpHz, 6},
+    };
+    if (ch[0].on) lsm.setOdr(lsmHz);
+    if (ch[1].on) adxl.setOdr(adxlHz);
+    Serial.printf("\nI2C load test for %.0f s at %u kHz...\n", secs, I2C_HZ / 1000);
+    screen("I2C BUS TEST", "RUNNING", "", "", "");
+    i2cResetStats();
+    uint32_t start = micros(), busy = 0;
+    for (auto &c : ch) { c.period = c.hz ? 1000000UL / c.hz : 0; c.next = start; c.last = 0; }
+    while (micros() - start < secs * 1e6f) {
+        uint32_t now = micros();
+        for (int k = 0; k < 3; k++) {
+            Chan &c = ch[k];
+            if (!c.on || (int32_t)(now - c.next) < 0) continue;
+            uint32_t t0 = micros();
+            bool ok;
+            if (k == 0) { LsmSample s; ok = lsm.read(s); }
+            else if (k == 1) { float a[3]; ok = adxl.read(a); }
+            else { float p, t; ok = bmp.read(p, t); }
+            uint32_t t1 = micros(), dur = t1 - t0;
+            busy += dur;
+            c.reads++;
+            if (!ok) c.errs++;
+            c.durSum += dur;
+            c.durMax = max(c.durMax, dur);
+            if (c.last) {
+                uint32_t gap = t0 - c.last;
+                c.gapMax = max(c.gapMax, gap);
+                if (gap > c.period * 3 / 2) c.late++;
+            }
+            c.last = t0;
+            c.next += c.period;
+            if ((int32_t)(t1 - c.next) > (int32_t)c.period) c.next = t1;   // fell behind; don't burst to catch up
+        }
+    }
+    float elapsed = (micros() - start) / 1e6f;
+    float theoryBits = 0;
+    Serial.println("  sensor      target  achieved  read avg/max us  max gap us  late  errors");
+    for (auto &c : ch) {
+        if (!c.on) { Serial.printf("  %-10s  off / not present\n", c.name); continue; }
+        theoryBits += (29 + 9 * c.bytes) * (float)c.hz;      // START, addr+W, reg, rSTART, addr+R, data, STOP
+        Serial.printf("  %-10s  %5u  %8.0f  %6lu / %-6lu  %10lu  %4lu  %6lu\n", c.name, c.hz, c.reads / elapsed,
+                      (unsigned long)(c.reads ? c.durSum / c.reads : 0), (unsigned long)c.durMax,
+                      (unsigned long)c.gapMax, (unsigned long)c.late, (unsigned long)c.errs);
+    }
+    float theoryPct = 100 * theoryBits / I2C_HZ, busyPct = 100 * busy / 1e6f / elapsed;
+    Serial.printf("  theoretical bus load %.1f kbit/s = %.1f%% of %u kHz\n", theoryBits / 1000, theoryPct, I2C_HZ / 1000);
+    Serial.printf("  measured time spent in I2C reads %.1f%% (includes driver overhead)\n", busyPct);
+    Serial.printf("  driver errors %lu of %lu transactions (last code %u)\n", (unsigned long)i2cStats.errors,
+                  (unsigned long)i2cStats.transactions, i2cStats.lastError);
+    bool ok = busyPct < 70 && i2cStats.errors == 0;
+    for (auto &c : ch) if (c.on && c.late > c.reads / 100) ok = false;
+    Serial.println(ok ? "  PASS: under the 60-70% guideline with no errors" : "  CHECK: bus is saturated, late, or erroring at these rates");
+    char l1[16], l2[16];
+    snprintf(l1, sizeof(l1), "LOAD %.0f%%", busyPct);
+    snprintf(l2, sizeof(l2), "ERR %lu", (unsigned long)i2cStats.errors);
+    screen("I2C BUS TEST", l1, l2, ok ? "PASS" : "CHECK", "");
+    if (lsm.present()) lsm.setOdr(SAMPLE_HZ);
+    if (adxl.present()) adxl.setOdr(SAMPLE_HZ);
+}
+
+static void cmdShow() {
+    Serial.printf("\nCalibration (LSM6DSO32 at +-%u g, +-%u dps):\n", cal.lsm_acc_fs_g, cal.lsm_gyro_fs_dps);
+    printAccelCal("LSM6DSO32", cal.lsm_acc);
+    printAccelCal("ADXL375", cal.adxl);
+    if (cal.gyro_valid)
+        Serial.printf("  gyro bias [%+.4f %+.4f %+.4f] dps, noise [%.4f %.4f %.4f], at %.1f C\n", cal.gyro_bias_dps[0],
+                      cal.gyro_bias_dps[1], cal.gyro_bias_dps[2], cal.gyro_noise_dps[0], cal.gyro_noise_dps[1],
+                      cal.gyro_noise_dps[2], cal.gyro_temp_c);
+    else
+        Serial.println("  gyro bias: not calibrated");
+
+    auto jsonAccel = [](const char *key, const AccelCal &a) {
+        Serial.printf("\"%s\":{\"valid\":%d,\"M\":[", key, a.valid);
+        for (int i = 0; i < 9; i++) Serial.printf("%s%.6f", i ? "," : "", a.M[i]);
+        Serial.printf("],\"b\":[%.6f,%.6f,%.6f],\"rms_err_g\":%.5f}", a.b[0], a.b[1], a.b[2], a.rms_err_g);
+    };
+    Serial.printf("JSON {\"lsm_acc_fs_g\":%u,\"lsm_gyro_fs_dps\":%u,", cal.lsm_acc_fs_g, cal.lsm_gyro_fs_dps);
+    jsonAccel("lsm_acc", cal.lsm_acc);
+    Serial.print(",");
+    jsonAccel("adxl", cal.adxl);
+    Serial.printf(",\"gyro\":{\"valid\":%d,\"bias_dps\":[%.5f,%.5f,%.5f],\"temp_c\":%.2f}}\n", cal.gyro_valid,
+                  cal.gyro_bias_dps[0], cal.gyro_bias_dps[1], cal.gyro_bias_dps[2], cal.gyro_temp_c);
+}
+
+static void cmdDump() {
+    Serial.println("sensor,face,ax,ay,az");
+    for (int f = 0; f < 6; f++)
+        if (lsmFaces.done[f]) Serial.printf("lsm6dso32,%s,%.6f,%.6f,%.6f\n", FACE_NAME[f], lsmFaces.mean[f][0], lsmFaces.mean[f][1], lsmFaces.mean[f][2]);
+    for (int f = 0; f < 6; f++)
+        if (adxlFaces.done[f]) Serial.printf("adxl375,%s,%.6f,%.6f,%.6f\n", FACE_NAME[f], adxlFaces.mean[f][0], adxlFaces.mean[f][1], adxlFaces.mean[f][2]);
+}
+
+static void cmdFs(int g, int dps) {
+    if (!(g == 4 || g == 8 || g == 16 || g == 32) || !(dps == 250 || dps == 500 || dps == 1000 || dps == 2000)) {
+        Serial.println("usage: fs <4|8|16|32> <250|500|1000|2000>");
+        return;
+    }
+    lsm.begin(g, dps, SAMPLE_HZ);
+    Serial.printf("LSM6DSO32 now at +-%d g, +-%d dps. Use the same ranges as the flight firmware, then re-run accel6 and gyro.\n", g, dps);
+    if (g != cal.lsm_acc_fs_g || dps != cal.lsm_gyro_fs_dps)
+        Serial.println("Stored calibration was taken at different ranges.");
+}
+
+static void idleScreen() {
+    char l1[16], l2[16], l3[16];
+    snprintf(l1, sizeof(l1), "IMU%c HG%c BA%c", lsm.present() ? '+' : '-', adxl.present() ? '+' : '-', bmp.present() ? '+' : '-');
+    snprintf(l2, sizeof(l2), "ACC %s %s", cal.lsm_acc.valid ? "OK" : "--", cal.adxl.valid ? "OK" : "--");
+    snprintf(l3, sizeof(l3), "GYRO %s", cal.gyro_valid ? "OK" : "--");
+    screen("CAL MODE", l1, l2, l3, "SERIAL:help");
+}
+
+static void handleLine(char *line) {
+    char *cmd = strtok(line, " \t");
+    if (!cmd) return;
+    char *a1 = strtok(nullptr, " \t"), *a2 = strtok(nullptr, " \t"), *a3 = strtok(nullptr, " \t"), *a4 = strtok(nullptr, " \t");
+    if (!strcmp(cmd, "help") || !strcmp(cmd, "?")) cmdHelp();
+    else if (!strcmp(cmd, "scan")) cmdScan();
+    else if (!strcmp(cmd, "accel6")) cmdAccel6();
+    else if (!strcmp(cmd, "gyro")) cmdGyro(a1 ? atof(a1) : 30);
+    else if (!strcmp(cmd, "baro")) cmdBaro(a1 ? atof(a1) : 60);
+    else if (!strcmp(cmd, "verify")) cmdVerify(a1 ? atof(a1) : 3);
+    else if (!strcmp(cmd, "live")) cmdLive();
+    else if (!strcmp(cmd, "bus")) cmdBus(a1 ? atof(a1) : 5, a2 ? atoi(a2) : 833, a3 ? atoi(a3) : 800, a4 ? atoi(a4) : 100);
+    else if (!strcmp(cmd, "fs")) cmdFs(a1 ? atoi(a1) : 0, a2 ? atoi(a2) : 0);
+    else if (!strcmp(cmd, "show")) cmdShow();
+    else if (!strcmp(cmd, "dump")) cmdDump();
+    else if (!strcmp(cmd, "save")) saveCal();
+    else if (!strcmp(cmd, "clear")) {
+        calErase();
+        calDefaults(cal);
+        lsm.begin(cal.lsm_acc_fs_g, cal.lsm_gyro_fs_dps, SAMPLE_HZ);
+        Serial.println("Calibration erased.");
+    } else Serial.printf("Unknown command '%s', type 'help'.\n", cmd);
+    idleScreen();
+}
+
+void setup() {
+    Serial.begin(115200);
+    delay(1500);                                  // give the USB serial monitor time to attach
+
+    pinMode(VEXT_CTRL, OUTPUT);
+    digitalWrite(VEXT_CTRL, HIGH);
+    pinMode(TFT_LED_K, OUTPUT);
+    digitalWrite(TFT_LED_K, HIGH);
+    delay(100);
+    tftSPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
+    tft.initR(INITR_MINI160x80);
+    tft.invertDisplay(true);
+    tft.setColRowStart(26, 1);
+    tft.setRotation(1);
+    tft.fillScreen(TFT_BG);
+    tft.setTextSize(2);
+    tft.setTextWrap(false);
+
+    bool haveCal = calLoad(cal);
+    i2cBegin();
+    Serial.println("\n=== Rocket logger calibration mode ===");
+    Serial.println(haveCal ? "Loaded stored calibration." : "No stored calibration yet.");
+    cmdScan();
+    cmdHelp();
+    idleScreen();
+    Serial.print("> ");
+}
+
+void loop() {
+    static char buf[96];
+    static size_t len = 0;
+    while (Serial.available()) {
+        char c = Serial.read();
+        if (c == '\r' || c == '\n') {
+            if (!len) continue;
+            buf[len] = 0;
+            Serial.println(buf);
+            delay(20);                            // swallow the rest of a CR/LF so it doesn't abort the command
+            while (Serial.peek() == '\r' || Serial.peek() == '\n') Serial.read();
+            handleLine(buf);
+            len = 0;
+            Serial.print("> ");
+        } else if (len < sizeof(buf) - 1) {
+            buf[len++] = c;
+        }
+    }
+}
