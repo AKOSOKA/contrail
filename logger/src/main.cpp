@@ -86,7 +86,9 @@ static void sendPosition() {
 }
 
 // Display: 160x80 panel, rotation 1 (landscape), text size 2 -> 13 chars x 5 rows of 12x16 px cells.
-#define TFT_TEAL      0x0679   // RGB565 teal (0,204,204-ish); tweak to taste
+// This panel is wired BGR (RGB565 red/blue fields swapped), so build the colour with R and B swapped.
+// Teal = (R0, G204, B200); passed as (200, 204, 0) so it displays correctly.
+#define TFT_TEAL      ((uint16_t)(((200 >> 3) << 11) | ((204 >> 2) << 5) | (0 >> 3)))
 #define TFT_BG        0x0000
 #define TFT_TEXT_SIZE 2
 #define TFT_COLS      13
@@ -138,6 +140,7 @@ void setup() {
     tftSPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
     tft.initR(INITR_MINI160x80);   // white background / garbled edge rows? try INITR_MINI160x80_PLUGIN
     tft.invertDisplay(true);       // this panel shows inverted colours otherwise (white background)
+    tft.setColRowStart(26, 1);     // 160x80 glass sits at col 26 / row 1 of the ST7735 RAM (lib default is 24/0)
     tft.setRotation(1);
     tft.fillScreen(TFT_BG);
     tft.setTextSize(TFT_TEXT_SIZE);
