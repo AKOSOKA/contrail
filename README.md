@@ -10,4 +10,5 @@ An all-in-one hobby rocketry flight computer using IMUs, barometric pressure dat
 | `ground_station_gui/` | Laptop GUI | Processing (open the folder via File > Open) |
 
 `packet.h` is duplicated in `logger/include` and `ground_station/include`; keep the two copies identical.
+The ground station's USB serial output (read by the GUI) is specified in `ground_station/SERIAL_PROTOCOL.md`.
 See `RocketLoggerV2.md` for the full system design.
