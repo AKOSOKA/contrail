@@ -2,7 +2,9 @@
 // Generates a synthetic flight (pad wait, boost, coast, apogee, drogue, main,
 // landing) with sensor noise, spikes, barometer lag and a transonic-style baro
 // glitch, feeds it through FlightEstimator exactly like the firmware does and
-// checks the detected events against the truth.
+// checks the detected events against the truth. It flies three times: a standard
+// 15 C day, a 0 C day with the pad temperature given to the estimator, and the same
+// cold day without it (to show what the temperature correction buys).
 //
 //   g++ -O2 -std=c++17 -I../lib/flight_core flight_sim.cpp ../lib/flight_core/flight_estimator.cpp -o flight_sim && ./flight_sim
 //
@@ -21,8 +23,11 @@ struct Logged { uint32_t t; uint8_t code, a, b; float h, v; };
 static Logged events[64];
 static int nEvents = 0;
 
+static bool verbose = true;
+
 static void onEvent(const FlightEvent &e, void *) {
     if (nEvents < 64) events[nEvents++] = {e.t_ms, e.code, e.a, e.b, e.h, e.v};
+    if (!verbose) return;
     static const char *names[] = {"", "STATE", "LIFTOFF", "APOGEE", "PYRO_DROGUE", "PYRO_MAIN",
                                   "PYRO_DROGUE_BACKUP", "PYRO_MAIN_BACKUP", "TOUCHDOWN", "CALIBRATED", "BARO_FORCED"};
     if (e.code == EVT_STATE_CHANGE)
@@ -43,7 +48,11 @@ static void check(bool ok, const char *what) {
     if (!ok) failures++;
 }
 
-static float heightToPressure(float h, float p0) { return p0 * powf(1.0f - h / 44330.0f, 5.255f); }
+// Pressure at height h in an atmosphere whose ground temperature is tC (6.5 K/km lapse).
+// At 15 C this is the standard atmosphere the estimator's formula assumes.
+static float heightToPressure(float h, float p0, float tC) {
+    return p0 * powf(1.0f - h * 0.0065f / (tC + 273.15f), 5.255f);
+}
 
 // Truth model for one flight
 struct Truth {
@@ -52,7 +61,12 @@ struct Truth {
     double tLaunch = 0, tApogee = -1, hApogee = 0, tMainOpen = -1;
 };
 
-int main() {
+// Flies one synthetic flight. airTempC: true ground air temperature. estTempC: value
+// given to the estimator (NaN = not set, standard 15 C). Returns the apogee error in %.
+static float runFlight(const char *title, float airTempC, float estTempC, bool fullChecks) {
+    printf("=== %s ===\n", title);
+    nEvents = 0;
+    verbose = fullChecks;
     const double LAUNCH_T = 25.0;      // pad wait (calibration + ready)
     const double BURN_S = 2.5;
     const double THRUST = 75.0;        // m/s^2 specific thrust
@@ -69,13 +83,14 @@ int main() {
 
     FlightEstimator est;
     est.begin(cfg, onEvent, nullptr);
+    if (estTempC == estTempC) est.setPadTempC(estTempC);
 
     Truth tr;
     const double dt = 0.002;   // 500 Hz IMU like the firmware
     float baroLagged = 101325.0f;
     float ct = cosf(TILT_DEG * 0.0174533f), st = sinf(TILT_DEG * 0.0174533f);
     double tFinal = 400;
-    printf("Event log:\n");
+    if (verbose) printf("Event log:\n");
 
     for (int step = 0; step * dt < tFinal; step++) {
         double t = step * dt;
@@ -125,7 +140,7 @@ int main() {
 
         // ---- barometer at 25 Hz with IIR-like lag, noise and a boost glitch ----
         if (step % 20 == 0) {
-            float p = heightToPressure((float)tr.h, 101325.0f);
+            float p = heightToPressure((float)tr.h, 101325.0f, airTempC);
             baroLagged += (p - baroLagged) * (0.04f / (0.04f + 0.6f));   // ~0.6 s IIR lag
             float meas = baroLagged + gauss(3.0f);
             if (tr.launched && t - tr.tLaunch > 1.5 && t - tr.tLaunch < 2.0) meas -= 2500.0f;   // shock glitch
@@ -140,6 +155,11 @@ int main() {
            tr.tMainOpen);
     printf("Estimate: max height %.1f m, max velocity %.1f m/s, IMU clips %u, baro rejects %u\n\n", s.max_h, s.max_v,
            s.imu_clips, s.baro_rejects);
+
+    const Logged *ap0 = find(EVT_APOGEE);
+    float apErr = ap0 ? (float)((ap0->h - tr.hApogee) / tr.hApogee * 100.0) : 999.0f;
+    printf("Apogee error %+.2f %%\n\n", apErr);
+    if (!fullChecks) return apErr;
 
     printf("Checks:\n");
     const Logged *cal = find(EVT_CALIBRATED), *lo = find(EVT_LIFTOFF), *ap = find(EVT_APOGEE);
@@ -159,6 +179,17 @@ int main() {
     check(mnb && fabs((mnb->t - lo->t) / 1000.0 - cfg.main_backup_s) < 0.01, "main backup = launch + 90 s");
     check(td != nullptr, "touchdown detected");
     check(s.state == STATE_TOUCHDOWN, "ends in TOUCHDOWN");
+    printf("\n");
+    return apErr;
+}
+
+int main() {
+    runFlight("Standard day: 15 C, no pad temperature set", 15.0f, NAN, true);
+    float fixed = runFlight("Cold day: 0 C, pad temperature set to 0 C", 0.0f, 0.0f, true);
+    float raw = runFlight("Cold day: 0 C, pad temperature NOT set (reference)", 0.0f, NAN, false);
+    printf("Temperature correction checks:\n");
+    check(raw > 4.0f, "uncorrected, a 0 C day overreads apogee by more than 4 %");
+    check(fabsf(fixed) < 1.5f, "corrected, the 0 C day apogee is within 1.5 %");
 
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;

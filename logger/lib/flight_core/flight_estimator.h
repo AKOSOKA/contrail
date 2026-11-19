@@ -22,6 +22,8 @@ struct EstimatorSnapshot {
     float    acc_vert = 0;            // measured vertical acceleration, gravity removed (m/s^2)
     float    baro_h = 0;              // median-filtered barometric height AGL (m)
     float    p0 = 0;                  // ground reference pressure (Pa), 0 = no baro yet
+    float    pad_temp_c = 15;         // air temperature used for the baro height scale (deg C)
+    float    baro_scale = 1;          // (pad_temp_c + 273.15) / 288.15, applied to baro height
     float    q[4] = {1, 0, 0, 0};     // attitude quaternion (body -> earth)
     float    tilt_deg = 0;            // angle of the body axis `upAxis` from vertical
     float    max_h = 0;               // highest Kalman height since liftoff
@@ -58,6 +60,12 @@ public:
     void updateImu(uint32_t t_ms, float dt, const float accG[3], const float gyroDps[3]);
     // pressurePa: raw barometer pressure.
     void updateBaro(uint32_t t_ms, float pressurePa);
+
+    // Air temperature at the pad (deg C). Barometric height is scaled by T / 288.15 K,
+    // since the standard-atmosphere formula assumes 15 C and height per pascal grows
+    // with air temperature (about 0.35 % per degree). Clamped to -40..60 C. Refused in
+    // flight (returns false); safe to call before begin() or on the pad.
+    bool setPadTempC(float c);
 
     // Back to calibration (only allowed on the ground). Returns false in flight.
     bool recalibrate(uint32_t t_ms);
@@ -97,6 +105,7 @@ private:
     uint32_t liftoffCand_ = 0, burnoutCand_ = 0, apogeeCand_ = 0;
     uint32_t apogee_ms_ = 0, stillSince_ = 0, slowSince_ = 0;
     int baroRejectRun_ = 0;
+    float padTempC_ = 15.0f, baroScale_ = 1.0f;
     bool haveBaro_ = false;
     uint32_t lastBaroMs_ = 0;
 };

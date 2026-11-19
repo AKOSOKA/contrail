@@ -37,6 +37,15 @@ struct LinkInfo {
     uint32_t txCount = 0, txErrors = 0, acks = 0;
 };
 
+enum PadTempSource : uint8_t {
+    PAD_TEMP_DEFAULT = 0,   // 15 C standard atmosphere (no usable reading)
+    PAD_TEMP_SENSOR = 1,    // BMP280 at power-on
+    PAD_TEMP_PORTAL = 2,    // typed into the WiFi portal
+};
+static inline const char *padTempSourceName(uint8_t s) {
+    return s == PAD_TEMP_SENSOR ? "sensor at power-on" : s == PAD_TEMP_PORTAL ? "portal" : "default 15 C";
+}
+
 struct AppState {
     EstimatorSnapshot snap;
     ImuRaw   imu = {};
@@ -50,6 +59,10 @@ struct AppState {
     bool     wifiOn = false;
     bool     logging = false;      // records currently going to flash
     bool     calLsm = false, calGyro = false, calAdxl = false;   // stored calibration in use
+    // Pad air temperature for the baro height scale (see padTempChoose() in main.cpp)
+    float    bootTempC = NAN;      // BMP280 reading in the first second after power-on
+    float    padTempC = 15.0f;     // value in use
+    uint8_t  padTempSrc = PAD_TEMP_DEFAULT;
 };
 
 extern AppState app;

@@ -16,7 +16,21 @@ void FlightEstimator::begin(const FlightConfig &cfg, EventFn fn, void *ctx) {
         clipG_[i].setFloor(50.0f);   // dps
     }
     s_ = EstimatorSnapshot();
+    s_.pad_temp_c = padTempC_;
+    s_.baro_scale = baroScale_;
     resetCalibration(0);
+}
+
+bool FlightEstimator::setPadTempC(float c) {
+    if (inFlight()) return false;
+    if (!(c == c)) c = 15.0f;                 // NaN: standard atmosphere
+    if (c < -40.0f) c = -40.0f;
+    if (c > 60.0f) c = 60.0f;
+    padTempC_ = c;
+    baroScale_ = (c + 273.15f) / 288.15f;
+    s_.pad_temp_c = padTempC_;
+    s_.baro_scale = baroScale_;
+    return true;
 }
 
 void FlightEstimator::emit(uint32_t t_ms, uint8_t code, uint8_t a, uint8_t b) {
@@ -183,7 +197,7 @@ void FlightEstimator::updateBaro(uint32_t t_ms, float pressurePa) {
         // follow slow weather drift on the pad so the zero stays at ground level
         s_.p0 += (pm - s_.p0) * (dt / P0_TRACK_TAU_S);
     }
-    float z = pressureToHeight(pm, s_.p0);
+    float z = pressureToHeight(pm, s_.p0) * baroScale_;   // corrected for pad air temperature
     s_.baro_h = z;
     if (s_.state == STATE_TOUCHDOWN) return;
 

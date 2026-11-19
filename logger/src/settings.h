@@ -17,5 +17,12 @@ struct Settings {
 
 extern Settings settings;
 
+// Pad air temperature override (deg C) for the baro height scale, set in the portal.
+// NAN = use the BMP280 reading taken in the first second after power-on. Deliberately
+// NOT saved: it is forgotten at power-off so one day's air temperature can never leak
+// into another day's flight.
+extern float padTempOverrideC;
+static const float PAD_TEMP_MIN_C = -20.0f, PAD_TEMP_MAX_C = 45.0f;   // plausible field air
+
 void settingsLoad();
 void settingsSave();

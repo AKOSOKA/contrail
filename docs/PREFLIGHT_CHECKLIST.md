@@ -117,6 +117,14 @@ Redo this part whenever you re-solder, re-mount or swap a sensor, do a full chip
 
 ### On the pad
 
+- [ ] **Acclimatise the logger before first power-on.** Leave it unpowered in open, shaded air
+      (bay open, out of the sun and off a warm car seat) for about 10 minutes. At power-on it
+      takes one BMP280 temperature reading and uses it to correct baro height for air
+      temperature (about 0.35 % of height per °C, roughly 100 m on a 3 km flight on a 5 °C day).
+      If the logger has to be rebooted after it has warmed up, type the field air temperature
+      into the portal instead (*Pad air temperature*). That value is forgotten at power-off.
+- [ ] Portal status shows *Pad air temp* close to the real air temperature and its source
+      (`sensor at power-on` or `portal`). `default 15 C` means no usable reading: enter one.
 - [ ] Power the logger once the rocket is on the rail, then **leave it untouched for 10 s**: it
       averages ground pressure, gyro bias and starting attitude in Calibration and moves to
       Ready. If it was bumped, type `recal` on USB, or power-cycle.

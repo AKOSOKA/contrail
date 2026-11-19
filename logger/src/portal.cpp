@@ -36,6 +36,7 @@ details summary{cursor:pointer;color:#f0b43c;margin:8px 0}
 <label>Telemetry rate</label><select id="telem_hz"><option>1</option><option>2</option><option>5</option><option>10</option></select>
 <label>Flash logging</label><select id="logging"><option value="1">On</option><option value="0">Off</option></select>
 <label>WiFi password (8+ chars, applies after reboot)</label><input id="wifi_pass" maxlength="23">
+<label>Pad air temperature &deg;C for baro height (blank = sensor reading at power-on; forgotten at power-off)</label><input id="pad_temp_c" type="number" step="0.5" min="-20" max="45" placeholder="auto">
 <details><summary>Advanced: pyro timings (logged only, never transmitted)</summary>
 <label>Drogue: seconds after apogee</label><input id="drogue_delay_s" type="number" step="0.1" min="0">
 <label>Main: metres above ground, descending</label><input id="main_alt_m" type="number" step="1" min="0">
@@ -51,7 +52,7 @@ details summary{cursor:pointer;color:#f0b43c;margin:8px 0}
 <button class="danger" onclick="if(confirm('Reboot?'))post('/reboot')">Reboot</button></div>
 <script>
 const $=id=>document.getElementById(id);
-const F=['link_phrase','freq_mhz','telem_hz','logging','wifi_pass','drogue_delay_s','main_alt_m','drogue_backup_s','main_backup_s','liftoff_accel_g'];
+const F=['link_phrase','freq_mhz','telem_hz','logging','wifi_pass','pad_temp_c','drogue_delay_s','main_alt_m','drogue_backup_s','main_backup_s','liftoff_accel_g'];
 function row(k,v,c){return `<div class="r"><span>${k}</span><span class="${c||''}">${v}</span></div>`}
 function post(u){fetch(u,{method:'POST'}).then(r=>r.text()).then(t=>$('msg').textContent=t)}
 function save(){const b=new URLSearchParams();F.forEach(f=>b.append(f,$(f).value));
@@ -61,7 +62,8 @@ function tick(){fetch('/status.json').then(r=>r.json()).then(s=>{
 let h=row('State',s.state,s.state=='READY'?'g':'a')+row('LoRa link',s.link?'CONNECTED':'NO ACK',s.link?'g':'b')
 +row('Ground stn hears us',s.link?`${s.gs_rssi} dBm / ${s.gs_snr} dB`:'--')
 +row('GNSS fix',s.gnss_silent?'NO DATA':s.fix?'YES':'NO',s.fix?'g':'b')+row('Sats used / in view / HDOP',`${s.sats} / ${s.sats_view} / ${s.hdop}`)
-+row('Height / velocity',`${s.h} m / ${s.v} m/s`)+row('Baro height',`${s.baro_h} m`)+row('Tilt',`${s.tilt} deg`)
++row('Height / velocity',`${s.h} m / ${s.v} m/s`)+row('Baro height',`${s.baro_h} m`)
++row('Pad air temp',`${s.pad_t} &deg;C (${s.pad_t_src}), power-on ${s.boot_t==null?'--':s.boot_t+' &deg;C'}`,s.pad_t_src=='default 15 C'?'w':'')+row('Tilt',`${s.tilt} deg`)
 +row('Battery',`${s.batt} V`,s.batt<3.6?'w':'')
 +row('IMU calibration',`LSM ${s.cal_lsm?'yes':'NO'}, gyro ${s.cal_gyro?'yes':'NO'}, ADXL ${s.cal_adxl?'yes':'NO'}`,s.cal_lsm&&s.cal_adxl?'g':'w');
 for(const k of ['baro','imu','highg']){const x=s[k];h+=row(k.toUpperCase(),x.ok?`OK  ${x.reads} reads, ${x.errors} err, gap ${x.gap_ms} ms`:(x.present?'STALE':'NOT FOUND'),x.ok?'g':'b')}
@@ -96,11 +98,15 @@ static void handleStatus() {
     };
     const char *logStatus = !flightLog.ok() ? "NO PARTITION" : flightLog.erasing() ? "ERASING" : flightLog.full() ? "FULL"
                           : flightLog.writeErrors() ? "WRITE ERRORS" : !settings.logging ? "OFF" : "OK";
-    char b[640];
+    char bootT[12];
+    if (isnan(a.bootTempC)) strcpy(bootT, "null");
+    else snprintf(bootT, sizeof(bootT), "%.1f", a.bootTempC);
+    char b[768];
     snprintf(b, sizeof(b),
-             "{\"state\":\"%s\",\"link\":%d,\"gs_rssi\":%d,\"gs_snr\":%.1f,\"fix\":%d,\"sats\":%u,\"sats_view\":%u,\"gnss_silent\":%d,\"hdop\":%.1f,"
+             "{\"pad_t\":%.1f,\"pad_t_src\":\"%s\",\"boot_t\":%s,\"state\":\"%s\",\"link\":%d,\"gs_rssi\":%d,\"gs_snr\":%.1f,\"fix\":%d,\"sats\":%u,\"sats_view\":%u,\"gnss_silent\":%d,\"hdop\":%.1f,"
              "\"h\":%.1f,\"v\":%.1f,\"baro_h\":%.1f,\"tilt\":%.1f,\"batt\":%.2f,\"log_kb\":%lu,\"log_cap_kb\":%lu,"
              "\"log_status\":\"%s\",\"log_dropped\":%lu,\"cal_lsm\":%d,\"cal_gyro\":%d,\"cal_adxl\":%d,",
+             a.padTempC, padTempSourceName(a.padTempSrc), bootT,
              flightStateName(a.snap.state), a.link.up, a.link.gsRssi, a.link.gsSnr, a.gnss.fix, a.gnss.sats, a.gnss.satsView, a.gnss.silent, a.gnss.hdop,
              a.snap.h, a.snap.v, a.snap.baro_h, a.snap.tilt_deg, a.battV, (unsigned long)(flightLog.usedBytes() / 1024),
              (unsigned long)(flightLog.capacity() / 1024), logStatus, (unsigned long)flightLog.dropped(), a.calLsm,
@@ -111,15 +117,17 @@ static void handleStatus() {
 }
 
 static void handleSettingsJson() {
-    char b[400], phrase[64], pass[64];
+    char b[448], phrase[64], pass[64], padT[12];
+    if (isnan(padTempOverrideC)) strcpy(padT, "\"\"");
+    else snprintf(padT, sizeof(padT), "%.1f", padTempOverrideC);
     jsonEscape(phrase, sizeof(phrase), settings.link_phrase);
     jsonEscape(pass, sizeof(pass), settings.wifi_pass);
     const FlightConfig &f = settings.flight;
     snprintf(b, sizeof(b),
-             "{\"link_phrase\":\"%s\",\"freq_mhz\":%.3f,\"telem_hz\":%u,\"logging\":%d,\"wifi_pass\":\"%s\","
+             "{\"link_phrase\":\"%s\",\"freq_mhz\":%.3f,\"telem_hz\":%u,\"logging\":%d,\"wifi_pass\":\"%s\",\"pad_temp_c\":%s,"
              "\"drogue_delay_s\":%.1f,\"main_alt_m\":%.0f,\"drogue_backup_s\":%.1f,\"main_backup_s\":%.1f,"
              "\"liftoff_accel_g\":%.1f}",
-             phrase, settings.freq_mhz, settings.telem_hz, settings.logging, pass,
+             phrase, settings.freq_mhz, settings.telem_hz, settings.logging, pass, padT,
              f.drogue_delay_s, f.main_alt_m, f.drogue_backup_s, f.main_backup_s, f.liftoff_accel_g);
     server.send(200, "application/json", b);
 }
@@ -136,6 +144,13 @@ static void handleSettingsPost() {
     if (freq < 863.0f || freq > 870.0f) { sendText(400, "Frequency must be 863-870 MHz"); return; }
     if (hz != 1 && hz != 2 && hz != 5 && hz != 10) { sendText(400, "Telemetry rate: 1, 2, 5 or 10"); return; }
     if (pass.length() < 8 || pass.length() >= sizeof(s.wifi_pass)) { sendText(400, "WiFi password: 8-23 chars"); return; }
+    String padArg = server.arg("pad_temp_c");
+    padArg.trim();
+    float padT = NAN;
+    if (padArg.length()) {
+        padT = padArg.toFloat();
+        if (padT < PAD_TEMP_MIN_C || padT > PAD_TEMP_MAX_C) { sendText(400, "Pad temperature: -20 to 45 C, or blank"); return; }
+    }
     FlightConfig f;
     f.drogue_delay_s = server.arg("drogue_delay_s").toFloat();
     f.main_alt_m = server.arg("main_alt_m").toFloat();
@@ -155,6 +170,7 @@ static void handleSettingsPost() {
     s.logging = server.arg("logging") == "1";
     s.flight = f;
     settings = s;
+    padTempOverrideC = padT;
     settingsSave();
     reqApplySettings = true;
     telemetrySetLinkId(linkIdFromPhrase(settings.link_phrase));

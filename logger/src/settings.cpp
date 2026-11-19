@@ -1,8 +1,10 @@
 #include "settings.h"
 #include <Preferences.h>
+#include <math.h>   // NAN
 #include <string.h>
 
 Settings settings;
+float padTempOverrideC = NAN;
 
 static const char *NS = "rlog";
 static const uint16_t SETTINGS_LAYOUT = 1;   // bump when Settings changes shape

@@ -75,7 +75,10 @@ struct __attribute__((packed)) BootRec {
     uint8_t  telem_hz, link_id, logging, reserved0;
     float    liftoff_g, drogue_delay_s, main_alt_m, drogue_backup_s, main_backup_s;
     uint8_t  cal_lsm, cal_adxl;     // 1 = 6-position calibration applied
-    uint8_t  reserved[22];
+    float    boot_temp_c;           // BMP280 at power-on (NAN = no reading)
+    float    pad_temp_c;            // air temperature used for the baro height scale
+    uint8_t  pad_temp_src;          // PadTempSource
+    uint8_t  reserved[13];
 };
 
 struct __attribute__((packed)) CalRec {
@@ -83,7 +86,9 @@ struct __attribute__((packed)) CalRec {
     float    p0;
     float    gyro_bias[3];
     float    q[4];
-    uint8_t  reserved[24];
+    float    pad_temp_c;            // air temperature used for the baro height scale
+    float    baro_scale;            // (pad_temp_c + 273.15) / 288.15
+    uint8_t  reserved[16];
 };
 
 static_assert(sizeof(SensorRec) == LOG_REC_SIZE, "SensorRec size");

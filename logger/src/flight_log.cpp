@@ -206,18 +206,18 @@ uint32_t FlightLog::exportCsv(Print &out) {
                 len = snprintf(line, sizeof(line),
                     "B,%lu,%s,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,boot=%lu freq=%.3f telem_hz=%u link_id=%u logging=%u "
                     "liftoff_g=%.2f drogue_delay_s=%.1f main_alt_m=%.0f drogue_backup_s=%.1f main_backup_s=%.1f "
-                    "cal_lsm=%u cal_adxl=%u\n",
+                    "cal_lsm=%u cal_adxl=%u boot_temp_c=%.1f pad_temp_c=%.1f pad_temp_src=%u\n",
                     (unsigned long)h->t_ms, st, (unsigned long)b->boot_count, b->freq_mhz, b->telem_hz, b->link_id,
                     b->logging, b->liftoff_g, b->drogue_delay_s, b->main_alt_m, b->drogue_backup_s, b->main_backup_s,
-                    b->cal_lsm, b->cal_adxl);
+                    b->cal_lsm, b->cal_adxl, b->boot_temp_c, b->pad_temp_c, b->pad_temp_src);
                 break;
             }
             case REC_CAL: {
                 const CalRec *c = (const CalRec *)rec;
                 len = snprintf(line, sizeof(line),
-                    "C,%lu,%s,,,,,,,,,,,,,,,,,%.4f,%.4f,%.4f,%.4f,,,,,,,,,,,,,,,,,,,p0=%.1f gyro_bias=%.3f/%.3f/%.3f\n",
+                    "C,%lu,%s,,,,,,,,,,,,,,,,,%.4f,%.4f,%.4f,%.4f,,,,,,,,,,,,,,,,,,,p0=%.1f gyro_bias=%.3f/%.3f/%.3f pad_temp_c=%.1f baro_scale=%.4f\n",
                     (unsigned long)h->t_ms, st, c->q[0], c->q[1], c->q[2], c->q[3], c->p0, c->gyro_bias[0],
-                    c->gyro_bias[1], c->gyro_bias[2]);
+                    c->gyro_bias[1], c->gyro_bias[2], c->pad_temp_c, c->baro_scale);
                 break;
             }
         }

@@ -42,6 +42,54 @@ static bool lsmCalMatches() {
 
 // ---------------------------------------------------------------- logging policy
 
+// Pad air temperature for the baro height scale: the portal override if set, else the
+// BMP280 reading from power-on if it looks like outdoor air, else the standard 15 C.
+// The power-on reading is taken once, so a later recal or settings change never picks
+// up a board that has since warmed itself or sat in the sun.
+static void padTempChoose() {
+    float boot, t = 15.0f;
+    uint8_t src = PAD_TEMP_DEFAULT;
+    portENTER_CRITICAL(&gLock);
+    boot = app.bootTempC;
+    portEXIT_CRITICAL(&gLock);
+    if (!isnan(padTempOverrideC)) {
+        t = padTempOverrideC;
+        src = PAD_TEMP_PORTAL;
+    } else if (!isnan(boot) && boot >= PAD_TEMP_MIN_C && boot <= PAD_TEMP_MAX_C) {
+        t = boot;
+        src = PAD_TEMP_SENSOR;
+    }
+    portENTER_CRITICAL(&gLock);
+    app.padTempC = t;
+    app.padTempSrc = src;
+    portEXIT_CRITICAL(&gLock);
+}
+
+static float padTempInUse() {
+    portENTER_CRITICAL(&gLock);
+    float t = app.padTempC;
+    portEXIT_CRITICAL(&gLock);
+    return t;
+}
+
+// First BMP280 temperature after power-on, before the radio, GNSS and CPU warm the board.
+static void readBootTemp() {
+    BaroRaw b;
+    float t = NAN;
+    for (int i = 0; i < 5 && isnan(t); i++) {
+        delay(50);   // first conversion (temp x2, pressure x16) takes ~45 ms after begin()
+        if (sensors.readBaro(b) && b.tempC > -60.0f && b.tempC < 100.0f) t = b.tempC;
+    }
+    portENTER_CRITICAL(&gLock);
+    app.bootTempC = t;
+    portEXIT_CRITICAL(&gLock);
+    padTempChoose();
+    AppState a = appCopy();
+    if (isnan(t)) Serial.println("Pad temperature: no BMP280 reading at power-on");
+    else Serial.printf("Pad temperature: BMP280 read %.1f C at power-on\n", t);
+    Serial.printf("Baro height scale uses %.1f C (%s)\n", a.padTempC, padTempSourceName(a.padTempSrc));
+}
+
 static bool loggingWanted() { return settings.logging && flightLog.ok(); }
 
 // Full rate in flight and for LOG_TAIL_MS after touchdown, LOG_PAD_HZ otherwise.
@@ -88,6 +136,8 @@ static void onFlightEvent(const FlightEvent &e, void *) {
         c.p0 = s.p0;
         for (int i = 0; i < 3; i++) c.gyro_bias[i] = s.gyro_bias[i];
         for (int i = 0; i < 4; i++) c.q[i] = s.q[i];
+        c.pad_temp_c = s.pad_temp_c;
+        c.baro_scale = s.baro_scale;
         flightLog.push(&c);
     }
 }
@@ -108,6 +158,10 @@ static void logBoot() {
     b.main_backup_s = settings.flight.main_backup_s;
     b.cal_lsm = lsmCalOk && cal.lsm_acc.valid;
     b.cal_adxl = cal.adxl.valid;
+    AppState a = appCopy();
+    b.boot_temp_c = a.bootTempC;
+    b.pad_temp_c = a.padTempC;
+    b.pad_temp_src = a.padTempSrc;
     flightLog.push(&b);
 }
 
@@ -129,6 +183,7 @@ static void updateLsmCal() {
 }
 
 static void sensorTask(void *) {
+    est.setPadTempC(padTempInUse());
     est.begin(settings.flight, onFlightEvent, nullptr);
 
     TickType_t wake = xTaskGetTickCount();
@@ -151,6 +206,8 @@ static void sensorTask(void *) {
         if (reqApplySettings) {
             reqApplySettings = false;
             est.setConfig(settings.flight);
+            padTempChoose();                    // portal override may have changed
+            est.setPadTempC(padTempInUse());    // refused in flight (the portal is off then anyway)
         }
         if (reqRecalibrate) {
             reqRecalibrate = false;
@@ -360,6 +417,7 @@ void setup() {
     displayBegin();
     flightLog.begin();
     sensors.begin();
+    readBootTemp();
     updateLsmCal();
     if (loggingWanted()) logBoot();
     gnssBegin();
@@ -384,6 +442,8 @@ static void printStatus() {
     const EstimatorSnapshot &s = a.snap;
     Serial.printf("state %s  h %.1f m  v %.1f m/s  baro %.1f m  tilt %.1f deg  p0 %.1f Pa\n", flightStateName(s.state), s.h,
                   s.v, s.baro_h, s.tilt_deg, s.p0);
+    Serial.printf("pad temp %.1f C (%s), power-on reading %.1f C, baro scale %.4f\n", s.pad_temp_c,
+                  padTempSourceName(a.padTempSrc), a.bootTempC, s.baro_scale);
     Serial.printf("gnss %s fix %d sats used %u in view %u hdop %.1f  %.7f %.7f %.1f m AMSL\n",
                   a.gnss.silent ? "NO DATA" : "talking", a.gnss.fix, a.gnss.sats, a.gnss.satsView, a.gnss.hdop, a.gnss.lat,
                   a.gnss.lon, a.gnss.altM);
