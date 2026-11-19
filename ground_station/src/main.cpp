@@ -262,7 +262,9 @@ static void drawMainPage(char *b, size_t n) {
     if (last.fix) snprintf(b, n, "%.5f %.5f", last.lat, last.lon);
     else snprintf(b, n, "LAT -- LON --");
     u8g2.drawStr(0, 39, b);
-    snprintf(b, n, "S%u F:%c ALT %.0fm", last.sats, last.fix ? 'Y' : 'N', last.altM);
+    if (last.flags & TLM_FLAG_GNSS_SILENT) snprintf(b, n, "GNSS NO DATA");
+    else if (last.fix) snprintf(b, n, "S%u F:Y ALT %.0fm", last.sats, last.altM);   // in use, AMSL
+    else snprintf(b, n, "VIEW %u F:N", last.sats);                                // in view before a fix
     u8g2.drawStr(0, 49, b);
     // "UL" = the logger is hearing our ACKs
     snprintf(b, n, "RSSI %.0f SNR %.1f%s", lastRssi, lastSnr, (last.flags & TLM_FLAG_LINK_UP) ? " UL" : "");

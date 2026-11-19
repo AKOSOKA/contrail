@@ -164,7 +164,8 @@ int packets = 0, missed = 0, badLines = 0;
 int seq = -1, sats = 0, state = -1;
 boolean fix = false;
 double lat = 0, lon = 0;
-float altM = 0;   // GNSS altitude MSL
+float altM = 0;   // GNSS altitude AMSL as sent (whole metres); charts use altM - homeAltM
+final int TLM_FLAG_GNSS_SILENT = 0x80;   // packet.h: GNSS receiver sent no NMEA for 3 s
 long loggerUptimeMs = 0;
 
 // Flight bookkeeping (logger uptime based, so it is immune to radio gaps)

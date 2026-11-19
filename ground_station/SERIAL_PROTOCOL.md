@@ -34,12 +34,12 @@ Packet fields follow, in `packet.h` order:
 |---|---|
 | `seq` | Packet counter from the logger (wraps at 65535) |
 | `fix` | 1 = GNSS fix valid |
-| `sats` | Satellites in use |
+| `sats` | Satellites in use when `fix` = 1, satellites in view before a fix |
 | `lat`, `lon` | Degrees, 7 decimals |
-| `gnss_alt_m` | GNSS altitude, metres, 1 decimal |
+| `gnss_alt_m` | GNSS altitude above mean sea level (AMSL), metres, 1 decimal (whole metres over the radio) |
 | `uptime_ms` | Logger uptime |
 | `state` | Flight state: 0 CALIBRATION, 1 READY, 2 BOOST, 3 COAST, 4 APOGEE, 5 DROGUE, 6 MAIN, 7 TOUCHDOWN |
-| `flags` | `TLM_FLAG_*` bits from `packet.h` (fix, logger hears ACKs, logging, baro/IMU/high-g/flash OK) |
+| `flags` | `TLM_FLAG_*` bits from `packet.h` (fix, logger hears ACKs, logging, baro/IMU/high-g/flash OK, 0x80 GNSS receiver silent) |
 | `hdop` | GNSS HDOP, empty when unknown |
 | `kf_alt_m`, `kf_vel_ms` | Kalman height above the pad and vertical velocity |
 | `baro_alt_m` | Barometric height above the pad (median-filtered) |

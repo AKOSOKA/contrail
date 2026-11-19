@@ -60,8 +60,10 @@ void displayUpdate(uint32_t nowMs) {
     // Row 0: flight state + LoRa link
     line(0, "%-6s LK:%s", flightStateName(s.state), a.link.up ? "UP" : (a.link.radioOk ? "--" : "!!"));
 
-    // Row 1: GNSS fix + satellites
-    line(1, "FIX %c SAT %u", a.gnss.fix ? 'Y' : 'N', a.gnss.sats);
+    // Row 1: GNSS fix + satellites (in use with a fix, in view before one)
+    if (a.gnss.silent) line(1, "GNSS NO DATA");
+    else if (a.gnss.fix) line(1, "FIX Y SAT %u", a.gnss.sats);
+    else line(1, "FIX N VIEW %u", a.gnss.satsView);
 
     // Row 2: estimator
     if (!a.hImu.present) line(2, "NO IMU!");

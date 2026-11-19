@@ -79,7 +79,7 @@ void draw() {
   int chartY = top + mapH + gap;
   int chartH = (bottom - chartY - 2 * gap) / 3;
   drawChart(rx, chartY, rw, chartH, "ALTITUDE AGL (m)",
-    new FloatRing[] { altGnssHist, altBaroHist, altKfHist }, new color[] { DIM, PURPLE, ACCENT }, new String[] { "gnss", "baro", "kalman" });
+    new FloatRing[] { altGnssHist, altBaroHist, altKfHist }, new color[] { DIM, PURPLE, ACCENT }, new String[] { "gnss (above home)", "baro", "kalman" });
   chartY += chartH + gap;
   drawChart(rx, chartY, rw, chartH, "VERTICAL VELOCITY (m/s)  /  |ACCEL| (m/s²)",
     new FloatRing[] { accelHist, velHist }, new color[] { WARN, GOOD }, new String[] { "accel", "velocity" });
@@ -355,14 +355,19 @@ int drawGnssPanel(int x, int y, int w) {
   int h = 158;
   int ry = panel(x, y, w, h, "GNSS");
   if (!haveData) { row(x, ry, w, "no data", "", DIM); return y + h; }
-  row(x, ry, w, "Fix", fix ? "YES" : "NO", fix ? GOOD : BAD); ry += 20;
-  row(x, ry, w, "Satellites", str(sats), sats >= 6 ? TEXT : WARN); ry += 20;
+  // The logger flags a GNSS receiver that has sent no NMEA for 3 s (unpowered or wiring).
+  boolean silent = has("flags") && (((int)v("flags")) & TLM_FLAG_GNSS_SILENT) != 0;
   boolean hOk = has("hdop");
   float hdop = (float)v("hdop");
-  row(x, ry, w, "HDOP", hOk ? String.format("%.1f", hdop) : "--", !hOk ? DIM : (hdop <= 2 ? GOOD : (hdop <= 5 ? WARN : BAD))); ry += 20;
+  String fixText = silent ? "NO DATA" : (fix ? "YES" : "NO") + (hOk ? String.format(" / %.1f", hdop) : " / --");
+  color fixColor = silent || !fix ? BAD : (!hOk ? TEXT : (hdop <= 2 ? GOOD : (hdop <= 5 ? WARN : BAD)));
+  row(x, ry, w, "Fix / HDOP", fixText, fixColor); ry += 20;
+  // Before a fix the logger sends satellites in view; with a fix, satellites in use.
+  row(x, ry, w, fix ? "Satellites used" : "Satellites in view", silent ? "--" : str(sats), silent ? DIM : (sats >= 6 ? TEXT : WARN)); ry += 20;
   if (fix) {
     row(x, ry, w, "Lat", String.format("%.7f", lat), TEXT); ry += 20;
     row(x, ry, w, "Lon", String.format("%.7f", lon), TEXT); ry += 20;
+    row(x, ry, w, "Altitude AMSL", Float.isNaN(altM) ? "--" : String.format("%.0f m", altM), TEXT); ry += 20;
   } else if (haveLastFix) {
     row(x, ry, w, "Last lat", String.format("%.7f", fixLat), WARN); ry += 20;
     row(x, ry, w, "Last lon", String.format("%.7f", fixLon), WARN); ry += 20;

@@ -12,7 +12,9 @@
 
 struct GnssInfo {
     bool     fix = false;          // location valid and fresh
-    uint8_t  sats = 0;
+    uint8_t  sats = 0;             // in use (GGA)
+    uint8_t  satsView = 0;         // in view (GSV), meaningful before a fix
+    bool     silent = true;        // no NMEA from the receiver for 3 s (unpowered / wiring)
     uint8_t  fixQuality = 0;       // GGA
     uint8_t  fixType = 0;          // GSA: 1 none, 2 2D, 3 3D (0 unknown)
     float    hdop = 0, pdop = 0;   // 0 unknown

@@ -60,7 +60,7 @@ fetch('/settings.json').then(r=>r.json()).then(s=>F.forEach(f=>$(f).value=s[f]))
 function tick(){fetch('/status.json').then(r=>r.json()).then(s=>{
 let h=row('State',s.state,s.state=='READY'?'g':'a')+row('LoRa link',s.link?'CONNECTED':'NO ACK',s.link?'g':'b')
 +row('Ground stn hears us',s.link?`${s.gs_rssi} dBm / ${s.gs_snr} dB`:'--')
-+row('GNSS fix',s.fix?'YES':'NO',s.fix?'g':'b')+row('Satellites / HDOP',`${s.sats} / ${s.hdop}`)
++row('GNSS fix',s.gnss_silent?'NO DATA':s.fix?'YES':'NO',s.fix?'g':'b')+row('Sats used / in view / HDOP',`${s.sats} / ${s.sats_view} / ${s.hdop}`)
 +row('Height / velocity',`${s.h} m / ${s.v} m/s`)+row('Baro height',`${s.baro_h} m`)+row('Tilt',`${s.tilt} deg`)
 +row('Battery',`${s.batt} V`,s.batt<3.6?'w':'')
 +row('IMU calibration',`LSM ${s.cal_lsm?'yes':'NO'}, gyro ${s.cal_gyro?'yes':'NO'}, ADXL ${s.cal_adxl?'yes':'NO'}`,s.cal_lsm&&s.cal_adxl?'g':'w');
@@ -98,10 +98,10 @@ static void handleStatus() {
                           : flightLog.writeErrors() ? "WRITE ERRORS" : !settings.logging ? "OFF" : "OK";
     char b[640];
     snprintf(b, sizeof(b),
-             "{\"state\":\"%s\",\"link\":%d,\"gs_rssi\":%d,\"gs_snr\":%.1f,\"fix\":%d,\"sats\":%u,\"hdop\":%.1f,"
+             "{\"state\":\"%s\",\"link\":%d,\"gs_rssi\":%d,\"gs_snr\":%.1f,\"fix\":%d,\"sats\":%u,\"sats_view\":%u,\"gnss_silent\":%d,\"hdop\":%.1f,"
              "\"h\":%.1f,\"v\":%.1f,\"baro_h\":%.1f,\"tilt\":%.1f,\"batt\":%.2f,\"log_kb\":%lu,\"log_cap_kb\":%lu,"
              "\"log_status\":\"%s\",\"log_dropped\":%lu,\"cal_lsm\":%d,\"cal_gyro\":%d,\"cal_adxl\":%d,",
-             flightStateName(a.snap.state), a.link.up, a.link.gsRssi, a.link.gsSnr, a.gnss.fix, a.gnss.sats, a.gnss.hdop,
+             flightStateName(a.snap.state), a.link.up, a.link.gsRssi, a.link.gsSnr, a.gnss.fix, a.gnss.sats, a.gnss.satsView, a.gnss.silent, a.gnss.hdop,
              a.snap.h, a.snap.v, a.snap.baro_h, a.snap.tilt_deg, a.battV, (unsigned long)(flightLog.usedBytes() / 1024),
              (unsigned long)(flightLog.capacity() / 1024), logStatus, (unsigned long)flightLog.dropped(), a.calLsm,
              a.calGyro, a.calAdxl);

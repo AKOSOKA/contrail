@@ -32,6 +32,7 @@
 #define TLM_FLAG_IMU_OK    0x10
 #define TLM_FLAG_HIGHG_OK  0x20
 #define TLM_FLAG_FLASH_OK  0x40
+#define TLM_FLAG_GNSS_SILENT 0x80 // no NMEA from the GNSS receiver for 3 s (unpowered or wiring)
 
 // Logger -> ground station, ~10 Hz. State + Kalman + sensor summary + link data.
 // Pyro channels are deliberately NOT in here (RocketLoggerV2.md 3.7).
@@ -44,7 +45,7 @@ struct __attribute__((packed)) TelemetryPacket {
     uint32_t uptime_ms;    // logger uptime
     uint8_t  state;        // FlightState
     uint8_t  flags;        // TLM_FLAG_*
-    uint8_t  sats;         // satellites in use
+    uint8_t  sats;         // satellites in use with a fix, satellites in view before one
     uint8_t  hdop_x10;     // HDOP * 10, 255 = unknown
     int32_t  lat_e7;       // degrees * 1e7
     int32_t  lon_e7;       // degrees * 1e7

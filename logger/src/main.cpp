@@ -384,7 +384,8 @@ static void printStatus() {
     const EstimatorSnapshot &s = a.snap;
     Serial.printf("state %s  h %.1f m  v %.1f m/s  baro %.1f m  tilt %.1f deg  p0 %.1f Pa\n", flightStateName(s.state), s.h,
                   s.v, s.baro_h, s.tilt_deg, s.p0);
-    Serial.printf("gnss fix %d sats %u hdop %.1f  %.7f %.7f %.1f m\n", a.gnss.fix, a.gnss.sats, a.gnss.hdop, a.gnss.lat,
+    Serial.printf("gnss %s fix %d sats used %u in view %u hdop %.1f  %.7f %.7f %.1f m AMSL\n",
+                  a.gnss.silent ? "NO DATA" : "talking", a.gnss.fix, a.gnss.sats, a.gnss.satsView, a.gnss.hdop, a.gnss.lat,
                   a.gnss.lon, a.gnss.altM);
     Serial.printf("link %s  tx %lu (err %lu)  acks %lu  gs hears %d dBm\n", a.link.up ? "UP" : "DOWN",
                   (unsigned long)a.link.txCount, (unsigned long)a.link.txErrors, (unsigned long)a.link.acks, a.link.gsRssi);

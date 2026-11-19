@@ -87,8 +87,9 @@ static void buildPacket(TelemetryPacket &p, uint32_t nowMs) {
     p.flags = (a.gnss.fix ? TLM_FLAG_FIX : 0) | (a.link.up ? TLM_FLAG_LINK_UP : 0) | (a.logging ? TLM_FLAG_LOGGING : 0) |
               (fresh(a.hBaro) ? TLM_FLAG_BARO_OK : 0) | (fresh(a.hImu) ? TLM_FLAG_IMU_OK : 0) |
               (fresh(a.hHighg) ? TLM_FLAG_HIGHG_OK : 0) |
-              (flightLog.ok() && !flightLog.full() && flightLog.writeErrors() == 0 ? TLM_FLAG_FLASH_OK : 0);
-    p.sats = a.gnss.sats;
+              (flightLog.ok() && !flightLog.full() && flightLog.writeErrors() == 0 ? TLM_FLAG_FLASH_OK : 0) |
+              (a.gnss.silent ? TLM_FLAG_GNSS_SILENT : 0);
+    p.sats = a.gnss.fix ? a.gnss.sats : a.gnss.satsView;   // in use with a fix, in view before one
     p.hdop_x10 = a.gnss.hdop > 0 ? (uint8_t)min(254L, lroundf(a.gnss.hdop * 10)) : 255;
     p.lat_e7 = a.gnss.fix ? (int32_t)llround(a.gnss.lat * 1e7) : 0;
     p.lon_e7 = a.gnss.fix ? (int32_t)llround(a.gnss.lon * 1e7) : 0;
