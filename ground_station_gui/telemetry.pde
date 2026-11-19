@@ -251,6 +251,7 @@ void applyPacket(HashMap<String, Double> p, int nowMs) {
     if (track.size() > TRACK_MAX) track.remove(0);
   }
 
+  if (has("batt_v")) battHist.add(System.currentTimeMillis(), (float)v("batt_v"));
   altKfHist.add((float)v("kf_alt_m"));
   altBaroHist.add((float)v("baro_alt_m"));
   altGnssHist.add(fix && haveHome ? altM - homeAltM : Float.NaN);
@@ -292,6 +293,7 @@ void setHome() {
 void clearHistory() {
   track.clear();
   altKfHist.clear(); altBaroHist.clear(); altGnssHist.clear();
+  battHist.clear();
   velHist.clear(); accelHist.clear();
   rssiHist.clear(); snrHist.clear(); rssiBHist.clear();
   resetPeaks();
@@ -330,6 +332,45 @@ void logRow(String[] names, String[] vals) {
 }
 
 // Fixed-size ring buffer for chart history. NaN marks a missing sample.
+// Battery voltage over the whole session, however long. Packets are averaged into buckets
+// (5 s to start); when the buffer fills, neighbouring buckets are merged and the bucket
+// length doubles, so an overnight run still fits in a few hundred points.
+BattHistory battHist = new BattHistory();
+
+class BattHistory {
+  static final int CAP = 512;
+  long[] t = new long[CAP];   // bucket start, PC epoch ms
+  float[] v = new float[CAP]; // mean voltage in the bucket
+  int n = 0;
+  long stepMs = 5000;
+  long curStart = -1;
+  double curSum = 0;
+  int curN = 0;
+
+  void add(long nowMs, float x) {
+    if (Float.isNaN(x) || x <= 0) return;
+    if (curStart < 0) curStart = nowMs;
+    if (nowMs - curStart >= stepMs && curN > 0) {   // close the current bucket
+      if (n == CAP) compact();
+      t[n] = curStart; v[n] = (float)(curSum / curN); n++;
+      curStart = nowMs; curSum = 0; curN = 0;
+    }
+    curSum += x; curN++;
+  }
+  void compact() {
+    int m = 0;
+    for (int i = 0; i + 1 < n; i += 2) { t[m] = t[i]; v[m] = (v[i] + v[i + 1]) / 2; m++; }
+    if (n % 2 == 1) { t[m] = t[n - 1]; v[m] = v[n - 1]; m++; }
+    n = m;
+    stepMs *= 2;
+  }
+  // points including the bucket still filling
+  int size() { return n + (curN > 0 ? 1 : 0); }
+  long timeAt(int i) { return i < n ? t[i] : curStart; }
+  float valueAt(int i) { return i < n ? v[i] : (float)(curSum / curN); }
+  void clear() { n = 0; stepMs = 5000; curStart = -1; curSum = 0; curN = 0; }
+}
+
 class FloatRing {
   float[] v;
   int start = 0, n = 0;

@@ -494,7 +494,56 @@ void drawLoggerPanel(int x, int y, int w, int h) {
   boolean bOk = haveData && has("batt_v");
   float b = (float)v("batt_v");
   row(x, ry, w, "Battery", bOk ? String.format("%.2f V", b) : "--", !bOk ? DIM : (b >= 3.7 ? GOOD : (b >= 3.5 ? WARN : BAD))); ry += 20;
-  row(x, ry, w, "Fields", haveData ? (headerFromBoard ? cur.size() + " from board" : cur.size() + " default") : "--", DIM);
+  row(x, ry, w, "Fields", haveData ? (headerFromBoard ? cur.size() + " from board" : cur.size() + " default") : "--", DIM); ry += 26;
+  drawBattPlot(x + 12, ry, w - 24, y + h - ry - 10);
+}
+
+// Battery voltage since the GUI started (or since C), on the PC clock. The line runs on to
+// "now" flat after the last packet, so the point where it goes quiet is visible.
+void drawBattPlot(int x, int y, int w, int h) {
+  if (h < 40) return;
+  textFont(monoSmall);
+  fill(DIM);
+  textAlign(LEFT, TOP);
+  text("battery (V)", x, y);
+  int top = y + 16, bot = y + h - 14;
+  int px = x + 36, pw = w - 36, ph = bot - top;
+  int n = battHist.size();
+  if (n < 2) {
+    textAlign(CENTER, CENTER);
+    text("collecting...", px + pw / 2, top + ph / 2);
+    return;
+  }
+  float lo = Float.MAX_VALUE, hi = -Float.MAX_VALUE;
+  for (int i = 0; i < n; i++) { lo = min(lo, battHist.valueAt(i)); hi = max(hi, battHist.valueAt(i)); }
+  if (hi - lo < 0.1) { float mid = (hi + lo) / 2; lo = mid - 0.05; hi = mid + 0.05; }
+  long t0 = battHist.timeAt(0), t1 = Math.max(System.currentTimeMillis(), battHist.timeAt(n - 1) + 1);
+
+  stroke(EDGE);
+  strokeWeight(1);
+  line(px, top, px, bot);
+  line(px, bot, px + pw, bot);
+  noStroke();
+  textAlign(RIGHT, CENTER);
+  text(String.format("%.2f", hi), px - 4, top);
+  text(String.format("%.2f", lo), px - 4, bot);
+  textAlign(LEFT, TOP);
+  java.text.SimpleDateFormat hm = new java.text.SimpleDateFormat("HH:mm");
+  text(hm.format(new java.util.Date(t0)), px, bot + 2);
+  textAlign(RIGHT, TOP);
+  text(hm.format(new java.util.Date(t1)), px + pw, bot + 2);
+
+  float b = battHist.valueAt(n - 1);
+  stroke(b >= 3.7 ? GOOD : (b >= 3.5 ? WARN : BAD));
+  strokeWeight(1.5);
+  noFill();
+  beginShape();
+  for (int i = 0; i < n; i++)
+    vertex(map(battHist.timeAt(i), t0, t1, px, px + pw), map(battHist.valueAt(i), lo, hi, bot, top));
+  vertex(px + pw, map(b, lo, hi, bot, top));   // held flat to now
+  endShape();
+  noStroke();
+  strokeWeight(1);
 }
 
 String formatUptime(long ms) {
