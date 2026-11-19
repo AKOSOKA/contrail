@@ -228,7 +228,7 @@ void drawTopBar() {
     int age = millis() - lastRxMillis;
     fill(ageColor(age));
     textFont(monoBig);
-    String ageText = String.format("%.1f s", age / 1000.0);
+    String ageText = ageClock(age);
     text(ageText, width - 16, 22);
     float labelX = min(width - 140, width - 16 - textWidth(ageText) - 20);   // keep clear of a long timer
     textFont(mono);
@@ -238,6 +238,13 @@ void drawTopBar() {
     fill(DIM);
     text("last heard " + lastHeardText(), labelX, 35);
   }
+}
+
+// Packet age: tenths of a second while the link is live (under a minute), then h:mm:ss
+String ageClock(int ms) {
+  if (ms < 60000) return String.format("%.1f s", ms / 1000.0);
+  int sec = ms / 1000;
+  return String.format("%d:%02d:%02d", sec / 3600, (sec / 60) % 60, sec % 60);
 }
 
 // Smooth green -> amber -> red as the packet age grows
