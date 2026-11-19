@@ -27,7 +27,7 @@ boolean demo = false;
 final ArrayList<String> rxQueue = new ArrayList<String>();   // filled on the serial thread, drained in draw()
 String[] consoleLines = new String[4];
 
-PFont mono, monoBig;
+PFont mono, monoBig, monoSmall;
 
 color BG = color(18, 20, 24), PANEL = color(30, 33, 40), EDGE = color(55, 60, 70);
 color TEXT = color(225), DIM = color(140), ACCENT = color(90, 170, 255);
@@ -47,6 +47,7 @@ void setup() {
   surface.setResizable(true);
   mono = createFont("Monospaced", 14);
   monoBig = createFont("Monospaced", 26);
+  monoSmall = createFont("Monospaced", 12);
   for (int i = 0; i < consoleLines.length; i++) consoleLines[i] = "";
   scanPorts();
   autoConnect();
@@ -227,9 +228,15 @@ void drawTopBar() {
     int age = millis() - lastRxMillis;
     fill(ageColor(age));
     textFont(monoBig);
-    text(String.format("%.1f s", age / 1000.0), width - 16, 22);
+    String ageText = String.format("%.1f s", age / 1000.0);
+    text(ageText, width - 16, 22);
+    float labelX = min(width - 140, width - 16 - textWidth(ageText) - 20);   // keep clear of a long timer
     textFont(mono);
-    text(age < LINK_LOST_MS ? "since last packet" : "LINK LOST", width - 140, 24);
+    text(age < LINK_LOST_MS ? "since last packet" : "LINK LOST", labelX, 16);
+    // Wall-clock time of the last packet, so an overnight run shows when the logger went quiet
+    textFont(monoSmall);
+    fill(DIM);
+    text("last heard " + lastHeardText(), labelX, 35);
   }
 }
 

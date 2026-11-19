@@ -158,6 +158,17 @@ void handleValues(String[] names, String[] vals, String line, int nowMs) {
 
 boolean haveData = false;
 int lastRxMillis = 0;
+long lastRxEpochMs = 0;   // PC wall clock of the last packet
+
+// "17:48:01" today, "19 Nov 17:48:01" on an earlier day
+String lastHeardText() {
+  if (lastRxEpochMs == 0) return "--";
+  java.util.Calendar then = java.util.Calendar.getInstance(), now = java.util.Calendar.getInstance();
+  then.setTimeInMillis(lastRxEpochMs);
+  boolean sameDay = then.get(java.util.Calendar.YEAR) == now.get(java.util.Calendar.YEAR)
+    && then.get(java.util.Calendar.DAY_OF_YEAR) == now.get(java.util.Calendar.DAY_OF_YEAR);
+  return new java.text.SimpleDateFormat(sameDay ? "HH:mm:ss" : "d MMM HH:mm:ss").format(new java.util.Date(lastRxEpochMs));
+}
 int packets = 0, missed = 0, badLines = 0;
 
 // Convenience copies of the most used fields
@@ -215,6 +226,7 @@ void applyPacket(HashMap<String, Double> p, int nowMs) {
   if (has("lat") && has("lon")) { lat = v("lat"); lon = v("lon"); }
   altM = has("gnss_alt_m") ? (float)v("gnss_alt_m") : Float.NaN;
   lastRxMillis = nowMs;
+  lastRxEpochMs = System.currentTimeMillis();
   haveData = true;
   packets++;
 
