@@ -1,0 +1,18 @@
+I was unable to hold the logger in perfectly 90 degree positions on each face for the accel6 test, but enough to
+improve things. similarly for the adxlscale test, i struggled to move the board in perfectly straight directions
+but i still improved the calibration, below are the results.
+
+show
+
+Calibration (LSM6DSO32 at +-16 g, +-2000 dps):
+  LSM6DSO32 accel (rms |a| error 0.0064 g):
+    [+1.01066 +0.03210 -0.00988] * raw + -0.02998
+    [-0.01670 +1.02091 +0.02404] * raw + -0.00608
+    [+0.00526 -0.01750 +0.99931] * raw + +0.01311
+  ADXL375 accel (rms |a| error 0.0351 g):
+    [+1.03580 -0.00119 -0.02854] * raw + -0.79667
+    [+0.02532 +1.01624 +0.05451] * raw + +0.21924
+    [+0.02185 -0.03541 +0.99144] * raw + -0.00841
+  gyro bias [+2.7357 -4.5111 -2.3506] dps, noise [0.0573 0.0708 0.0509], at 18.8 C
+  ADXL375 scale match: not done (6-position scale only)
+JSON {"lsm_acc_fs_g":16,"lsm_gyro_fs_dps":2000,"lsm_acc":{"valid":1,"M":[1.010663,0.032098,-0.009884,-0.016701,1.020906,0.024040,0.005257,-0.017500,0.999312],"b":[-0.029983,-0.006081,0.013111],"rms_err_g":0.00636},"adxl":{"valid":1,"M":[1.035801,-0.001193,-0.028537,0.025324,1.016238,0.054507,0.021847,-0.035408,0.991442],"b":[-0.796668,0.219237,-0.008412],"rms_err_g":0.03513},"gyro":{"valid":1,"bias_dps":[2.73565,-4.51105,-2.35061],"temp_c":18.81},"adxl_scale":{"valid":0,"scale":[0.00000,0.00000,0.00000],"rms":0.00000}}
