@@ -42,6 +42,9 @@ static const float    STILL_GYRO_DPS   = 1.0f;   // max per-axis gyro std dev wh
 static const float    STILL_LSM_G      = 0.02f;  // max per-axis LSM accel std dev while "still"
 static const float    STILL_ADXL_G     = 0.25f;  // ADXL375 is ~49 mg/LSB, so a much looser gate
 static const float    FACE_MIN_G       = 0.8f;   // dominant axis must read at least this to count as a face
+// The ADXL375's zero-g offset can be several hundred mg before calibration, so a face can read
+// well under 0.8 g. Faces are still ~2 g apart on the dominant axis, so a looser gate is safe.
+static const float    FACE_MIN_G_ADXL  = 0.5f;
 static const float    ACCEL6_CAPTURE_S = 6.0f;   // capture per orientation (after a 1 s settle window)
 static const float    LSM_PASS_G       = 0.01f;  // 6-pos validation: within 1% of +-1 g
 static const float    ADXL_PASS_G      = 0.05f;  // ADXL375 validation tolerance (~1 LSB)
@@ -121,10 +124,10 @@ static void waitForSample() {
 static float mag3(const float v[3]) { return sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
 
 // Which face points up: index into FACE_NAME, or -1 if no axis is clearly vertical
-static int dominantFace(const float a[3]) {
+static int dominantFace(const float a[3], float minG = FACE_MIN_G) {
     int ax = 0;
     for (int i = 1; i < 3; i++) if (fabsf(a[i]) > fabsf(a[ax])) ax = i;
-    if (fabsf(a[ax]) < FACE_MIN_G) return -1;
+    if (fabsf(a[ax]) < minG) return -1;
     return ax * 2 + (a[ax] < 0 ? 1 : 0);
 }
 
@@ -286,7 +289,9 @@ static void cmdAccel6() {
         "\n6-position accelerometer calibration.\n"
         "Rest the board on a flat, level surface with each face pointing up in turn (+X, -X, +Y, -Y, +Z, -Z).\n"
         "Any order works: it captures automatically once the board is still on a face it hasn't seen.\n"
-        "Don't hold it by hand. A jig or a square block gives the best result.");
+        "Don't hold it by hand. A jig or a square block gives the best result.\n"
+        "Both accelerometers need all six faces. If the IMU finishes first, keep turning the board until the\n"
+        "ADXL375 list is empty too, or press Enter to finish with the IMU only (the ADXL375 keeps its old calibration).");
 
     const uint32_t settleN = SAMPLE_HZ;                         // 1 s still window before capture
     const uint32_t captureN = (uint32_t)(ACCEL6_CAPTURE_S * SAMPLE_HZ);
@@ -299,8 +304,19 @@ static void cmdAccel6() {
         return (!lsm.present() || lsmFaces.count() == 6) && (!adxl.present() || adxlFaces.count() == 6);
     };
 
+    bool adxlSkipped = false;
     while (!allDone()) {
-        if (abortRequested()) return;
+        if (Serial.available()) {
+            while (Serial.available()) Serial.read();
+            bool lsmDone = !lsm.present() || lsmFaces.count() == 6;
+            if (lsmDone && adxl.present() && adxlFaces.count() < 6) {
+                Serial.println("\n  Finishing with the IMU only: the ADXL375 keeps its previous calibration.");
+                adxlSkipped = true;
+                break;
+            }
+            Serial.println("\n** aborted **");
+            return;
+        }
         waitForSample();
         ImuSample s;
         readImu(s);
@@ -314,28 +330,40 @@ static void cmdAccel6() {
             a.meanf(am);
             h.meanf(hm);
             int lf = lsm.present() ? dominantFace(am) : -1;
-            int hf = adxl.present() ? dominantFace(hm) : -1;
+            int hf = adxl.present() ? dominantFace(hm, FACE_MIN_G_ADXL) : -1;
             bool still = (!lsm.present() || (g.maxSd() < STILL_GYRO_DPS && a.maxSd() < STILL_LSM_G)) &&
                          (!adxl.present() || h.maxSd() < STILL_ADXL_G);
             bool newFace = (lf >= 0 && !lsmFaces.done[lf]) || (hf >= 0 && !adxlFaces.done[hf]);
-            int shown = lsm.present() ? lf : hf;
+            bool lsmDone = !lsm.present() || lsmFaces.count() == 6;
+            int shown = (lsm.present() && !lsmDone) ? lf : hf;   // name the face of the sensor still collecting
+            if (shown < 0) shown = lf >= 0 ? lf : hf;
+            int promptKey = (lf + 1) * 8 + (hf + 1);
             if (still && newFace) {
                 capturing = true;
                 lsmTarget = lf;
                 adxlTarget = hf;
-                Serial.printf("  %s up: capturing %.0f s, keep still...\n", FACE_NAME[shown], ACCEL6_CAPTURE_S);
+                Serial.printf("  %s up: capturing %.0f s, keep still...\n", shown >= 0 ? FACE_NAME[shown] : "?", ACCEL6_CAPTURE_S);
                 char l1[16];
-                snprintf(l1, sizeof(l1), "%s UP", FACE_NAME[shown]);
+                snprintf(l1, sizeof(l1), "%s UP", shown >= 0 ? FACE_NAME[shown] : "?");
                 screen("ACCEL 6-POS", l1, "CAPTURING", "KEEP STILL", "");
-            } else if (shown != lastPrompt) {
-                lastPrompt = shown;
-                char todo[16] = "";
-                const FaceSet &fs = lsm.present() ? lsmFaces : adxlFaces;
-                for (int f = 0; f < 6; f++) if (!fs.done[f]) strncat(todo, FACE_NAME[f], sizeof(todo) - strlen(todo) - 1);
-                Serial.printf("  waiting: still on a new face. Remaining: %s\n", todo);
-                char l2[20];
-                snprintf(l2, sizeof(l2), "DONE %d/6", fs.count());
-                screen("ACCEL 6-POS", "TURN TO NEXT", l2, "TODO:", todo);
+            } else if (promptKey != lastPrompt) {
+                lastPrompt = promptKey;
+                char todoL[16] = "", todoH[16] = "";
+                for (int f = 0; f < 6; f++) {
+                    if (lsm.present() && !lsmFaces.done[f]) strncat(todoL, FACE_NAME[f], sizeof(todoL) - strlen(todoL) - 1);
+                    if (adxl.present() && !adxlFaces.done[f]) strncat(todoH, FACE_NAME[f], sizeof(todoH) - strlen(todoH) - 1);
+                }
+                Serial.printf("  waiting for a new face. IMU %d/6 (left: %s), ADXL375 %d/6 (left: %s)\n", lsmFaces.count(),
+                              todoL[0] ? todoL : "none", adxlFaces.count(), todoH[0] ? todoH : "none");
+                if (lsmDone && adxl.present())
+                    Serial.printf("    IMU is done. The ADXL375 reads [%+.2f %+.2f %+.2f] g here (face %s). Turn the board until\n"
+                                  "    one of its remaining faces is up, or press Enter to finish with the IMU only.\n",
+                                  hm[0], hm[1], hm[2], hf >= 0 ? FACE_NAME[hf] : "unclear");
+                char l2[20], l3[20], l4[20];
+                snprintf(l2, sizeof(l2), "IMU %d/6 HG %d/6", lsmFaces.count(), adxlFaces.count());
+                snprintf(l3, sizeof(l3), "IMU:%s", todoL[0] ? todoL : "done");
+                snprintf(l4, sizeof(l4), "HG:%s", todoH[0] ? todoH : "done");
+                screen("ACCEL 6-POS", "TURN TO NEXT", l2, l3, l4);
             }
             g.reset(); a.reset(); h.reset();
             continue;
@@ -347,8 +375,8 @@ static void cmdAccel6() {
         float am[3], hm[3];
         a.meanf(am);
         h.meanf(hm);
-        bool lsmOk = !lsm.present() || (g.maxSd() < STILL_GYRO_DPS && a.maxSd() < STILL_LSM_G && dominantFace(am) == lsmTarget);
-        bool adxlOk = !adxl.present() || (h.maxSd() < STILL_ADXL_G && dominantFace(hm) == adxlTarget);
+        bool lsmOk = !lsm.present() || lsmTarget < 0 || (g.maxSd() < STILL_GYRO_DPS && a.maxSd() < STILL_LSM_G && dominantFace(am) == lsmTarget);
+        bool adxlOk = !adxl.present() || adxlTarget < 0 || (h.maxSd() < STILL_ADXL_G && dominantFace(hm, FACE_MIN_G_ADXL) == adxlTarget);
         if (!lsmOk || !adxlOk) {
             Serial.printf("  rejected: moved during capture (gyro sd %.2f dps, accel sd %.4f g, adxl sd %.3f g). Try again.\n",
                           g.maxSd(), a.maxSd(), h.maxSd());
@@ -384,7 +412,10 @@ static void cmdAccel6() {
             pass &= ok;
         }
     }
-    if (adxl.present()) {
+    if (adxl.present() && adxlSkipped) {
+        Serial.printf("  ADXL375: only %d/6 faces, not fitted. Its previous calibration (%s) is kept.\n", adxlFaces.count(),
+                      cal.adxl.valid ? "valid" : "none");
+    } else if (adxl.present()) {
         AccelCal c;
         calIdentity(c);
         if (!fitAccel(adxlFaces, c)) { Serial.println("  ADXL375 fit failed (degenerate data)"); pass = false; }
