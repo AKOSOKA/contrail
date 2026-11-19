@@ -4,6 +4,11 @@ How the rocket logger's sensors are calibrated: what gets calibrated, how each p
 works, why it's needed, and step-by-step instructions. The procedures run on the
 calibration firmware in [`calibration/`](../calibration), not the flight firmware.
 
+> **Current board:** the IMU is an **LSM6DS3 at 0x6B**, not the LSM6DSO32 the design doc
+> specifies. Both the calibration tool and the flight firmware detect it and run it at
+> **±16 g / ±2000 dps** (it has no ±32 g range). Where this guide says "LSM6DSO32", read "the
+> IMU": the procedures are identical. Above 16 g only the ADXL375 measures acceleration.
+
 ## Contents
 
 1. [Overview](#1-overview)
@@ -20,7 +25,7 @@ calibration firmware in [`calibration/`](../calibration), not the flight firmwar
 
 | What | Sensor | Corrected for | Procedure | Stored? |
 |---|---|---|---|---|
-| Main accelerometer | LSM6DSO32 (±32 g) | Offset, scale and axis skew per axis | `accel6`: 6-position static fit | Yes (NVS) |
+| Main accelerometer | IMU: LSM6DS3 at ±16 g (or LSM6DSO32 at ±32 g) | Offset, scale and axis skew per axis | `accel6`: 6-position static fit | Yes (NVS) |
 | High-g accelerometer offset | ADXL375 (±200 g) | Offset (plus a rough scale and skew) | `accel6`: same 6-position fit, captured at the same time | Yes |
 | High-g accelerometer scale | ADXL375 | Scale per axis, matched to the LSM6DSO32 | `adxlscale`: shake test | Yes, folded into the ADXL375 fit |
 | Gyro bias | LSM6DSO32 | Zero-rate offset per axis | `gyro`: 30 s motionless average | Yes |
@@ -40,7 +45,7 @@ earlier drift problems in this project's flight data to exactly this kind of IMU
 ## 2. Before you start
 
 **You need:**
-- The logger board with the LSM6DSO32, ADXL375 and BMP280 wired to I2C on SDA 46 / SCL 45.
+- The logger board with the IMU (LSM6DS3 at 0x6B on the current build), ADXL375 and BMP280 wired to I2C on SDA 46 / SCL 45.
 - A flat, level, solid surface (a desk is fine; a spirit level helps).
 - Ideally a square-sided block or 3D-printed cube the board can be screwed or taped to, so each
   face can sit flat. Calibrating the board inside its final mount/sled is even better, because the
@@ -65,19 +70,22 @@ Do these in order. Total time is about 10 minutes.
 1. Open the `calibration/` folder in PlatformIO and upload it to the logger board.
 2. Open the serial monitor. On boot it scans the bus and prints something like:
    ```
-   LSM6DSO32 OK @0x6A (+-32 g, +-2000 dps)
+   LSM6DS3 OK @0x6B (+-16 g, +-2000 dps)
+             note: this is not an LSM6DSO32. It has no +-32 g range, so it runs at +-16 g
    ADXL375   OK @0x53
    BMP280    OK @0x76
    ```
+   The note is expected on the current board.
 3. If anything says `MISSING`, fix the wiring before going further (see
    [Troubleshooting](#6-troubleshooting)). Type `scan` to re-check.
 
 ### Step 2: confirm the IMU ranges
 
-The LSM6DSO32's calibration is only valid at the range it was taken at. The flight firmware runs
-**±32 g and ±2000 dps**, which is also the default here. If the flight firmware is ever changed to
-other ranges, type `fs <g> <dps>` (for example `fs 16 2000`) before calibrating. The ADXL375 has
-one fixed ±200 g range, so there's nothing to set for it.
+The IMU's calibration is only valid at the range it was taken at. The flight firmware runs the
+IMU at its largest range: **±16 g / ±2000 dps** on the LSM6DS3 (±32 g on an LSM6DSO32). The
+calibration tool picks the same default, so **leave `fs` alone**. The stored record notes the
+range, and the flight firmware ignores an IMU calibration taken at a different one (it says so
+at boot). The ADXL375 has one fixed ±200 g range, so there's nothing to set for it.
 
 ### Step 3: 6-position accelerometer calibration (`accel6`)
 
@@ -203,12 +211,13 @@ the tolerance is 5% and why the next step exists.
 error, and as explained above the 6-position fit can only narrow that to a few percent.
 
 **Why it matters.** The ADXL375 is there to measure what the LSM6DSO32 can't: motor kick,
-ejection shock and landing impact above 32 g. A 5% scale error on a 60 g ejection spike is a
+ejection shock and landing impact above the IMU's range (16 g on the LSM6DS3). A 5% scale error on a 60 g ejection spike is a
 3 g error in exactly the events you added it to measure.
 
 **How it works.** The fix is to calibrate the ADXL375 against the already calibrated LSM6DSO32
-at accelerations large enough to give the ADXL375 a usable signal, from 2 g up to 28 g, below
-where the LSM6DSO32 clips at 32 g. Shaking by hand easily reaches 5 to 15 g.
+at accelerations large enough to give the ADXL375 a usable signal: from 2 g up to 87.5% of the
+IMU's range, so 14 g on the LSM6DS3 (28 g on an LSM6DSO32), safely below where it clips. Shaking
+by hand easily reaches 5 to 15 g; shake firmly but you don't need to exceed 14 g.
 
 1. Both sensors are read together at about 800 Hz. The ADXL375's existing 6-position fit and the
    LSM6DSO32's calibration are applied, so offsets are already removed.
@@ -216,7 +225,7 @@ where the LSM6DSO32 clips at 32 g. Shaking by hand easily reaches 5 to 15 g.
    quantisation noise and evens out small timing and filter differences between the chips.
 3. Blocks are discarded if the board was rotating faster than 90 °/s. If it rotates, the two
    chips, sitting a few centimetres apart, feel different accelerations (centripetal and
-   tangential), and the comparison is no longer fair. Blocks below 2 g or above 28 g are also
+   tangential), and the comparison is no longer fair. Blocks below 2 g or above the IMU limit (14 g on the LSM6DS3) are also
    discarded.
 4. Both chips feel the same acceleration, so the size of the vector, |a|, must match even
    though their axes might point different ways on the board. With per-axis scale factors
@@ -236,7 +245,7 @@ that axis's scale isn't determined. Every factor must be between 0.85 and 1.15, 
 further out points to a wiring or mounting problem. The RMS magnitude mismatch after the fit must
 be under 3%.
 
-**Early boost as a reference.** The motor burn itself, which sits between 2 g and 32 g for most
+**Early boost as a reference.** The motor burn itself, which sits between 2 g and the IMU's range for most
 motors, is another chance to compare the two sensors. This isn't used yet: the flight log
 currently stores the LSM6DSO32 as a raw average and the ADXL375 as a calibrated peak per log row,
 and those can't be compared like-for-like. If the flight log later records a calibrated ADXL375
@@ -285,7 +294,16 @@ It passes if drift is under 1 m, noise under 0.5 m, and the largest step under 1
 
 **Why it isn't stored.** Ground pressure changes with the weather by several hPa a day, which
 is tens of metres of altitude. The flight firmware averages p0 on the pad in its Calibration state
-at every boot instead (RocketLoggerV2.md section 3.4, "Barometer calibration"). This test is
+at every boot instead (RocketLoggerV2.md section 3.4, "Barometer calibration").
+
+**Air temperature is handled on the pad too.** Converting pressure to height assumes 15 °C air;
+height per pascal grows with air temperature, about 0.35% per °C (roughly 100 m too high on a
+3 km flight on a 5 °C day). The flight firmware takes one BMP280 temperature reading in the first
+second after power-on and scales baro height to match, falling back to 15 °C if the reading is
+outside -20 to 45 °C. That's why the pre-flight checklist asks you to let the logger acclimatise,
+unpowered, in open shaded air before powering it on at the pad. The WiFi portal can override the
+value (*Pad air temperature*) if the logger had to be powered on warm. Nothing here needs the
+calibration firmware. This test is
 pre-flight checklist item 2: it proves the sensor is quiet and steady, so a bad sensor or a
 draft-prone mounting gets caught on the bench.
 
@@ -311,11 +329,20 @@ record and the helper functions. The flight firmware (`logger/`) already include
 - `calApplyAccel(cal.lsm_acc, raw, out)` and `calApplyAccel(cal.adxl, raw, out)` apply
   `M·raw + b`. The ADXL375 scale match is already inside `cal.adxl`.
 - `calApplyGyro(cal, raw, out)` subtracts the gyro bias.
-- Inputs are in g and °/s using each chip's nominal datasheet sensitivity (LSM6DSO32 at ±32 g is
-  0.976 mg/LSB, ±2000 dps is 70 mdps/LSB, ADXL375 is 49 mg/LSB). Any driver works as long as
+- Inputs are in g and °/s using each chip's nominal datasheet sensitivity (LSM6DS3 at ±16 g is
+  0.488 mg/LSB, LSM6DSO32 at ±32 g is 0.976 mg/LSB, ±2000 dps is 70 mdps/LSB, ADXL375 is 49 mg/LSB). Any driver works as long as
   it uses those.
-- The flight firmware ignores the LSM6DSO32 calibration if it was taken at different ranges from
+- The flight firmware ignores the IMU calibration if it was taken at different ranges from
   the ones the firmware runs.
+- Not from this tool, but measured by the flight firmware itself at every power-up: ground
+  pressure p0 and the remaining gyro bias (10 s still on the pad, redone by *Recalibrate on pad*
+  in the WiFi portal or `recal` on USB), and the pad air temperature for the baro height scale
+  (see 4.5).
+
+**Warm-up: calibrating vs flying.** For the calibration procedures, let the board warm up for
+5 minutes first so the IMU offsets settle. For flying it's the other way round: power it on
+cold, after it has acclimatised in outside air, so the first temperature reading is the air
+temperature. The flight firmware's own pad calibration takes care of any IMU warm-up drift.
 
 Changing the layout of `CalData` requires bumping `CAL_VERSION`. Older stored records are then
 ignored, and the board needs recalibrating. Version 2 added the ADXL375 scale-match fields.
@@ -324,7 +351,8 @@ ignored, and the board needs recalibrating. Version 2 added the ADXL375 scale-ma
 
 | Symptom | Likely cause / fix |
 |---|---|
-| Scan says the IMU is an LSM6DS3 / LSM6DS3TR-C, not an LSM6DSO32 | `scan` prints the IMU's WHO_AM_I: 0x6C is an LSM6DSO32, 0x69 or 0x6A is an LSM6DS3-family chip. The tool still works with those, but they have no ±32 g range, so they run at ±16 g. The flight firmware expects ±32 g and will ignore a ±16 g calibration until it supports these chips |
+| Scan says the IMU is an LSM6DS3 / LSM6DS3TR-C, not an LSM6DSO32 | Expected on the current board. `scan` prints the IMU's WHO_AM_I: 0x6C is an LSM6DSO32, 0x69 or 0x6A is an LSM6DS3-family chip. Those have no ±32 g range, so both the tool and the flight firmware run them at ±16 g, and a ±16 g calibration is applied in flight |
+| Flight firmware says the IMU calibration was ignored (range mismatch) | The calibration was taken at a different `fs` from the one the flight firmware runs. Flash `calibration/`, leave `fs` at its default, redo `accel6`, `adxlscale` and `gyro` |
 | Sensor `MISSING` on scan | Wiring, power or pull-ups. `scan` lists every address that answers. Expected addresses are LSM6DSO32 0x6A/0x6B, ADXL375 0x53/0x1D, BMP280 0x76/0x77. Nothing at all means SDA/SCL are swapped, there are no pull-ups, or the sensors are unpowered |
 | `accel6` never starts capturing | The board isn't still enough (desk vibration, fan, hand on it), or it isn't flat enough for a face to read over 0.8 g |
 | `accel6` keeps rejecting a face | Something moves during the 6 s capture. Use a heavier block, or put a folded towel under the desk surface's vibration source |
@@ -344,7 +372,7 @@ ignored, and the board needs recalibrating. Version 2 added the ADXL375 scale-ma
 | Command | Default | Purpose |
 |---|---|---|
 | `scan` | | I2C scan and sensor ID check |
-| `fs <g> <dps>` | 32 2000 | LSM6DSO32 ranges to calibrate at |
+| `fs <g> <dps>` | chip maximum (16 2000 on the LSM6DS3) | IMU ranges to calibrate at; leave at the default |
 | `accel6` | | 6-position accelerometer calibration, both sensors |
 | `adxlscale [s]` | 40 s | ADXL375 scale match against the LSM6DSO32 |
 | `gyro [s]` | 30 s | Gyro bias |
