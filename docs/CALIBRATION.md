@@ -59,8 +59,7 @@ earlier drift problems in this project's flight data to exactly this kind of IMU
 - Let the board warm up for about 5 minutes after power-on first. MEMS offsets shift with
   temperature, mostly during the first few minutes.
 - Any time you re-mount or re-solder a sensor, calibrate again.
-- Press **Enter** to abort a running procedure (in `accel6`, once the IMU has all six faces,
-  Enter finishes with the IMU only instead).
+- Press **Enter** to abort a running procedure.
 
 ## 3. Step-by-step: full calibration session
 
@@ -94,15 +93,13 @@ at boot). The ADXL375 has one fixed ±200 g range, so there's nothing to set for
 2. Place the board on the flat surface with one face pointing straight up, and let go.
 3. After 1 s of stillness it starts capturing (the screen says `CAPTURING / KEEP STILL`). Don't
    touch it for the 6 s capture.
-4. The serial monitor prints the captured face for each sensor. The screen shows progress for
-   both accelerometers (`IMU 3/6 HG 3/6`) and which faces each still needs.
-5. Turn the board to another face and repeat until **both** lists are done: +X, -X, +Y, -Y,
-   +Z, -Z up, in any order. Each sensor names faces by its own axes, so if the ADXL375 is
-   mounted rotated its remaining face can have a different name from the IMU's.
-6. If the IMU finishes but the ADXL375 still lists a face, keep turning the board: the serial
-   monitor prints what the ADXL375 reads on each face to help. If it still won't take it, press
-   **Enter** to finish with the IMU only. The ADXL375 then keeps its previous calibration (none,
-   the first time), so `adxlscale` won't run until a full `accel6` has passed.
+4. The serial monitor prints the IMU and ADXL375 averages for that face, and the screen shows
+   `DONE n/6` and which faces are left.
+5. Turn the board to another face and repeat until all six are done: +X, -X, +Y, -Y, +Z, -Z
+   up, in any order. Faces are named by the IMU's axes.
+6. The ADXL375 is captured alongside every face. At the end its faces are matched to the IMU's
+   from each pair of opposite faces (the difference cancels its offset and leaves about 2 g on
+   one axis), and the matching is printed.
 7. It then fits and checks the calibration and prints a table like:
    ```
    +Z up: raw [+0.0132 -0.0087 +1.0091]  cal [+0.0001 -0.0002 +1.0000]  |a|=1.0000  max err 0.0003 g
@@ -113,8 +110,8 @@ at boot). The ADXL375 has one fixed ±200 g range, so there's nothing to set for
    ```
 8. If it says `FAIL`, nothing is saved. Run `accel6` again on a steadier surface.
 
-Faces are detected from each sensor's own axes, so it doesn't matter if the ADXL375 is mounted
-rotated relative to the LSM6DSO32. If the board moves during a capture, that face is rejected
+Faces are detected from the IMU, and the ADXL375's faces are matched afterwards, so it doesn't
+matter if the ADXL375 is mounted rotated relative to the IMU, or how large its offset is. If the board moves during a capture, that face is rejected
 and you just put it back down.
 
 ### Step 4: ADXL375 scale match (`adxlscale`)
@@ -360,7 +357,8 @@ ignored, and the board needs recalibrating. Version 2 added the ADXL375 scale-ma
 | Scan says the IMU is an LSM6DS3 / LSM6DS3TR-C, not an LSM6DSO32 | Expected on the current board. `scan` prints the IMU's WHO_AM_I: 0x6C is an LSM6DSO32, 0x69 or 0x6A is an LSM6DS3-family chip. Those have no ±32 g range, so both the tool and the flight firmware run them at ±16 g, and a ±16 g calibration is applied in flight |
 | Flight firmware says the IMU calibration was ignored (range mismatch) | The calibration was taken at a different `fs` from the one the flight firmware runs. Flash `calibration/`, leave `fs` at its default, redo `accel6`, `adxlscale` and `gyro` |
 | Sensor `MISSING` on scan | Wiring, power or pull-ups. `scan` lists every address that answers. Expected addresses are LSM6DSO32 0x6A/0x6B, ADXL375 0x53/0x1D, BMP280 0x76/0x77. Nothing at all means SDA/SCL are swapped, there are no pull-ups, or the sensors are unpowered |
-| `accel6` keeps waiting after the IMU shows 6/6 | The ADXL375 still needs a face (the screen's `HG:` line). Turn the board through the faces again; the serial monitor shows what the ADXL375 reads on each. Press Enter to finish with the IMU only if it won't capture |
+| `accel6` says the ADXL375 axes don't line up | The ADXL375 isn't mounted square to the IMU (axes must be parallel, any rotation by 90° is fine), or the board moved on one face. The IMU fit is still printed; nothing is saved. Re-run on a jig |
+| `requestFrom(): i2cWriteReadNonStop returned Error -1` in the monitor | An I2C read failed, usually a loose wire or connector that moves when the board is handled. Re-seat the sensor wiring and run `bus 10 833 800 100`, wiggling the board gently: it must finish with zero errors before flight |
 | Typed commands don't appear until Enter | The monitor sends a line on Enter. `monitor_echo = yes` in `platformio.ini` shows it as you type (in PlatformIO's monitor). Other serial monitors: turn on local echo, line ending CR or LF |
 | `accel6` never starts capturing | The board isn't still enough (desk vibration, fan, hand on it), or it isn't flat enough for a face to read over 0.8 g |
 | `accel6` keeps rejecting a face | Something moves during the 6 s capture. Use a heavier block, or put a folded towel under the desk surface's vibration source |

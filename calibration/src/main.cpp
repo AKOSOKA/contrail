@@ -281,6 +281,41 @@ static void readImu(ImuSample &s) {
     if (adxl.present()) adxl.read(s.adxl);
 }
 
+// Work out which ADXL375 face was up at each IMU orientation. For each IMU axis, the ADXL375
+// reading with that axis up minus the reading with it down cancels the ADXL375's offset and
+// leaves ~2 g along whichever ADXL375 axis is parallel to it. That gives the (signed axis)
+// mapping between the two chips however they are mounted, as long as their axes are parallel.
+static bool mapAdxlFaces(const float adxlAt[6][3], FaceSet &out) {
+    memset(&out, 0, sizeof(out));
+    bool used[3] = {false, false, false};
+    int map[6];
+    for (int i = 0; i < 3; i++) {
+        float d[3];
+        for (int k = 0; k < 3; k++) d[k] = adxlAt[2 * i][k] - adxlAt[2 * i + 1][k];
+        int j = 0;
+        for (int k = 1; k < 3; k++) if (fabsf(d[k]) > fabsf(d[j])) j = k;
+        float off = 0;
+        for (int k = 0; k < 3; k++) if (k != j) off = fmaxf(off, fabsf(d[k]));
+        Serial.printf("  IMU %s/%s -> ADXL375 difference [%+.2f %+.2f %+.2f] g\n", FACE_NAME[2 * i], FACE_NAME[2 * i + 1], d[0], d[1],
+                      d[2]);
+        if (fabsf(d[j]) < 1.4f || off > 0.6f || used[j]) {
+            Serial.println("  ADXL375 axes don't line up with the IMU's (needs ~2 g on one axis, under 0.6 g on the others).");
+            return false;
+        }
+        used[j] = true;
+        int up = 2 * j + (d[j] < 0 ? 1 : 0);   // ADXL face up when IMU +axis i is up
+        map[2 * i] = up;
+        map[2 * i + 1] = up ^ 1;
+    }
+    for (int f = 0; f < 6; f++) {
+        out.done[map[f]] = true;
+        memcpy(out.mean[map[f]], adxlAt[f], sizeof(float) * 3);
+    }
+    Serial.printf("  ADXL375 faces matched: IMU +X/+Y/+Z up = ADXL %s/%s/%s up\n", FACE_NAME[map[0]], FACE_NAME[map[2]],
+                  FACE_NAME[map[4]]);
+    return true;
+}
+
 static void cmdAccel6() {
     if (!lsm.present() && !adxl.present()) { Serial.println("No accelerometers found (run 'scan')."); return; }
     memset(&lsmFaces, 0, sizeof(lsmFaces));
@@ -289,34 +324,25 @@ static void cmdAccel6() {
         "\n6-position accelerometer calibration.\n"
         "Rest the board on a flat, level surface with each face pointing up in turn (+X, -X, +Y, -Y, +Z, -Z).\n"
         "Any order works: it captures automatically once the board is still on a face it hasn't seen.\n"
-        "Don't hold it by hand. A jig or a square block gives the best result.\n"
-        "Both accelerometers need all six faces. If the IMU finishes first, keep turning the board until the\n"
-        "ADXL375 list is empty too, or press Enter to finish with the IMU only (the ADXL375 keeps its old calibration).");
+        "Faces are named by the IMU's axes; the ADXL375 is captured at the same time and matched up at the end.\n"
+        "Don't hold it by hand. A jig or a square block gives the best result. Press Enter to abort.");
 
+    // Orientation is decided by the IMU alone (fine resolution, small offset). The ADXL375 is
+    // averaged alongside every capture and its faces are worked out afterwards from opposite-face
+    // pairs (see mapAdxlFaces), so its large uncalibrated offset can never stall the procedure.
+    const bool useLsm = lsm.present();
     const uint32_t settleN = SAMPLE_HZ;                         // 1 s still window before capture
     const uint32_t captureN = (uint32_t)(ACCEL6_CAPTURE_S * SAMPLE_HZ);
     Stats3 g, a, h;                                             // gyro, LSM accel, ADXL accel
+    FaceSet orient;                                             // per orientation: the deciding sensor's mean
+    float adxlAt[6][3];                                         // ADXL375 mean at each orientation
+    memset(&orient, 0, sizeof(orient));
+    memset(adxlAt, 0, sizeof(adxlAt));
     bool capturing = false;
-    int lastPrompt = -2;
-    int lsmTarget = 0, adxlTarget = 0;
+    int lastPrompt = -2, target = -1;
 
-    auto allDone = [&]() {
-        return (!lsm.present() || lsmFaces.count() == 6) && (!adxl.present() || adxlFaces.count() == 6);
-    };
-
-    bool adxlSkipped = false;
-    while (!allDone()) {
-        if (Serial.available()) {
-            while (Serial.available()) Serial.read();
-            bool lsmDone = !lsm.present() || lsmFaces.count() == 6;
-            if (lsmDone && adxl.present() && adxlFaces.count() < 6) {
-                Serial.println("\n  Finishing with the IMU only: the ADXL375 keeps its previous calibration.");
-                adxlSkipped = true;
-                break;
-            }
-            Serial.println("\n** aborted **");
-            return;
-        }
+    while (orient.count() < 6) {
+        if (abortRequested()) return;
         waitForSample();
         ImuSample s;
         readImu(s);
@@ -329,41 +355,24 @@ static void cmdAccel6() {
             float am[3], hm[3];
             a.meanf(am);
             h.meanf(hm);
-            int lf = lsm.present() ? dominantFace(am) : -1;
-            int hf = adxl.present() ? dominantFace(hm, FACE_MIN_G_ADXL) : -1;
-            bool still = (!lsm.present() || (g.maxSd() < STILL_GYRO_DPS && a.maxSd() < STILL_LSM_G)) &&
+            int of = useLsm ? dominantFace(am) : dominantFace(hm, FACE_MIN_G_ADXL);
+            bool still = (!useLsm || (g.maxSd() < STILL_GYRO_DPS && a.maxSd() < STILL_LSM_G)) &&
                          (!adxl.present() || h.maxSd() < STILL_ADXL_G);
-            bool newFace = (lf >= 0 && !lsmFaces.done[lf]) || (hf >= 0 && !adxlFaces.done[hf]);
-            bool lsmDone = !lsm.present() || lsmFaces.count() == 6;
-            int shown = (lsm.present() && !lsmDone) ? lf : hf;   // name the face of the sensor still collecting
-            if (shown < 0) shown = lf >= 0 ? lf : hf;
-            int promptKey = (lf + 1) * 8 + (hf + 1);
-            if (still && newFace) {
+            if (still && of >= 0 && !orient.done[of]) {
                 capturing = true;
-                lsmTarget = lf;
-                adxlTarget = hf;
-                Serial.printf("  %s up: capturing %.0f s, keep still...\n", shown >= 0 ? FACE_NAME[shown] : "?", ACCEL6_CAPTURE_S);
+                target = of;
+                Serial.printf("  %s up: capturing %.0f s, keep still...\n", FACE_NAME[of], ACCEL6_CAPTURE_S);
                 char l1[16];
-                snprintf(l1, sizeof(l1), "%s UP", shown >= 0 ? FACE_NAME[shown] : "?");
+                snprintf(l1, sizeof(l1), "%s UP", FACE_NAME[of]);
                 screen("ACCEL 6-POS", l1, "CAPTURING", "KEEP STILL", "");
-            } else if (promptKey != lastPrompt) {
-                lastPrompt = promptKey;
-                char todoL[16] = "", todoH[16] = "";
-                for (int f = 0; f < 6; f++) {
-                    if (lsm.present() && !lsmFaces.done[f]) strncat(todoL, FACE_NAME[f], sizeof(todoL) - strlen(todoL) - 1);
-                    if (adxl.present() && !adxlFaces.done[f]) strncat(todoH, FACE_NAME[f], sizeof(todoH) - strlen(todoH) - 1);
-                }
-                Serial.printf("  waiting for a new face. IMU %d/6 (left: %s), ADXL375 %d/6 (left: %s)\n", lsmFaces.count(),
-                              todoL[0] ? todoL : "none", adxlFaces.count(), todoH[0] ? todoH : "none");
-                if (lsmDone && adxl.present())
-                    Serial.printf("    IMU is done. The ADXL375 reads [%+.2f %+.2f %+.2f] g here (face %s). Turn the board until\n"
-                                  "    one of its remaining faces is up, or press Enter to finish with the IMU only.\n",
-                                  hm[0], hm[1], hm[2], hf >= 0 ? FACE_NAME[hf] : "unclear");
-                char l2[20], l3[20], l4[20];
-                snprintf(l2, sizeof(l2), "IMU %d/6 HG %d/6", lsmFaces.count(), adxlFaces.count());
-                snprintf(l3, sizeof(l3), "IMU:%s", todoL[0] ? todoL : "done");
-                snprintf(l4, sizeof(l4), "HG:%s", todoH[0] ? todoH : "done");
-                screen("ACCEL 6-POS", "TURN TO NEXT", l2, l3, l4);
+            } else if (of != lastPrompt) {
+                lastPrompt = of;
+                char todo[16] = "";
+                for (int f = 0; f < 6; f++) if (!orient.done[f]) strncat(todo, FACE_NAME[f], sizeof(todo) - strlen(todo) - 1);
+                Serial.printf("  waiting: still on a new face. Done %d/6, remaining: %s\n", orient.count(), todo);
+                char l2[20];
+                snprintf(l2, sizeof(l2), "DONE %d/6", orient.count());
+                screen("ACCEL 6-POS", "TURN TO NEXT", l2, "TODO:", todo);
             }
             g.reset(); a.reset(); h.reset();
             continue;
@@ -375,24 +384,30 @@ static void cmdAccel6() {
         float am[3], hm[3];
         a.meanf(am);
         h.meanf(hm);
-        bool lsmOk = !lsm.present() || lsmTarget < 0 || (g.maxSd() < STILL_GYRO_DPS && a.maxSd() < STILL_LSM_G && dominantFace(am) == lsmTarget);
-        bool adxlOk = !adxl.present() || adxlTarget < 0 || (h.maxSd() < STILL_ADXL_G && dominantFace(hm, FACE_MIN_G_ADXL) == adxlTarget);
-        if (!lsmOk || !adxlOk) {
+        bool ok = useLsm ? (g.maxSd() < STILL_GYRO_DPS && a.maxSd() < STILL_LSM_G && dominantFace(am) == target)
+                         : dominantFace(hm, FACE_MIN_G_ADXL) == target;
+        ok = ok && (!adxl.present() || h.maxSd() < STILL_ADXL_G);
+        if (!ok) {
             Serial.printf("  rejected: moved during capture (gyro sd %.2f dps, accel sd %.4f g, adxl sd %.3f g). Try again.\n",
                           g.maxSd(), a.maxSd(), h.maxSd());
         } else {
-            if (lsm.present() && lsmTarget >= 0 && !lsmFaces.done[lsmTarget]) {
-                lsmFaces.done[lsmTarget] = true;
-                memcpy(lsmFaces.mean[lsmTarget], am, sizeof(am));
-                Serial.printf("  LSM6DSO32 %s: [%+.4f %+.4f %+.4f] g (sd %.4f)\n", FACE_NAME[lsmTarget], am[0], am[1], am[2], a.maxSd());
-            }
-            if (adxl.present() && adxlTarget >= 0 && !adxlFaces.done[adxlTarget]) {
-                adxlFaces.done[adxlTarget] = true;
-                memcpy(adxlFaces.mean[adxlTarget], hm, sizeof(hm));
-                Serial.printf("  ADXL375   %s: [%+.3f %+.3f %+.3f] g (sd %.3f)\n", FACE_NAME[adxlTarget], hm[0], hm[1], hm[2], h.maxSd());
-            }
+            orient.done[target] = true;
+            memcpy(orient.mean[target], useLsm ? am : hm, sizeof(am));
+            memcpy(adxlAt[target], hm, sizeof(hm));
+            if (useLsm)
+                Serial.printf("  IMU     %s: [%+.4f %+.4f %+.4f] g (sd %.4f)\n", FACE_NAME[target], am[0], am[1], am[2], a.maxSd());
+            if (adxl.present())
+                Serial.printf("  ADXL375 at %s: [%+.3f %+.3f %+.3f] g (sd %.3f)\n", FACE_NAME[target], hm[0], hm[1], hm[2], h.maxSd());
         }
         g.reset(); a.reset(); h.reset();
+    }
+
+    bool adxlMapped = adxl.present();
+    if (useLsm) {
+        lsmFaces = orient;
+        if (adxl.present()) adxlMapped = mapAdxlFaces(adxlAt, adxlFaces);
+    } else {
+        adxlFaces = orient;
     }
 
     Serial.println("\nAll faces captured. Fitting...");
@@ -412,9 +427,10 @@ static void cmdAccel6() {
             pass &= ok;
         }
     }
-    if (adxl.present() && adxlSkipped) {
-        Serial.printf("  ADXL375: only %d/6 faces, not fitted. Its previous calibration (%s) is kept.\n", adxlFaces.count(),
+    if (adxl.present() && !adxlMapped) {
+        Serial.printf("  ADXL375: faces could not be matched, not fitted. Its previous calibration (%s) is kept.\n",
                       cal.adxl.valid ? "valid" : "none");
+        pass = false;
     } else if (adxl.present()) {
         AccelCal c;
         calIdentity(c);
