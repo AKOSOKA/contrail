@@ -193,6 +193,7 @@ float homeAltM = 0;
 boolean haveLastFix = false;
 double fixLat = 0, fixLon = 0;
 
+LongRing histT = new LongRing(HISTORY);   // PC time of each chart sample, same index as the FloatRings
 FloatRing altKfHist = new FloatRing(HISTORY);
 FloatRing altBaroHist = new FloatRing(HISTORY);
 FloatRing altGnssHist = new FloatRing(HISTORY);
@@ -252,6 +253,7 @@ void applyPacket(HashMap<String, Double> p, int nowMs) {
   }
 
   if (has("batt_v")) battHist.add(System.currentTimeMillis(), (float)v("batt_v"));
+  histT.add(System.currentTimeMillis());
   altKfHist.add((float)v("kf_alt_m"));
   altBaroHist.add((float)v("baro_alt_m"));
   altGnssHist.add(fix && haveHome ? altM - homeAltM : Float.NaN);
@@ -292,6 +294,7 @@ void setHome() {
 
 void clearHistory() {
   track.clear();
+  histT.clear();
   altKfHist.clear(); altBaroHist.clear(); altGnssHist.clear();
   battHist.clear();
   velHist.clear(); accelHist.clear();
@@ -369,6 +372,25 @@ class BattHistory {
   long timeAt(int i) { return i < n ? t[i] : curStart; }
   float valueAt(int i) { return i < n ? v[i] : (float)(curSum / curN); }
   void clear() { n = 0; stepMs = 5000; curStart = -1; curSum = 0; curN = 0; }
+}
+
+class LongRing {
+  long[] v;
+  int start = 0, n = 0;
+  LongRing(int cap) { v = new long[cap]; }
+  void add(long x) {
+    if (n < v.length) v[(start + n++) % v.length] = x;
+    else { v[start] = x; start = (start + 1) % v.length; }
+  }
+  long get(int i) { return v[(start + i) % v.length]; }
+  int size() { return n; }
+  void clear() { start = 0; n = 0; }
+  // index of the first sample at or after t (values are in time order)
+  int firstAtOrAfter(long t) {
+    int a = 0, b = n;
+    while (a < b) { int m = (a + b) >>> 1; if (get(m) < t) a = m + 1; else b = m; }
+    return a;
+  }
 }
 
 class FloatRing {

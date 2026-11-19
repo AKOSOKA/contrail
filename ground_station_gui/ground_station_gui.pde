@@ -14,7 +14,8 @@
 import processing.serial.*;
 
 static final int BAUD = 115200;
-static final int HISTORY = 1200;              // samples kept for charts (2 min at 10 Hz)
+static final int HISTORY = 7200;              // samples kept for charts (12 min at 10 Hz)
+static final long WINDOW_MS = 10 * 60 * 1000;  // charts show a rolling last 10 minutes
 static final int TRACK_MAX = 5000;            // track points kept
 static final int LINK_WARN_MS = 2000;         // packet age turns amber
 static final int LINK_LOST_MS = 5000;         // packet age turns red (matches the firmware's LINK_TIMEOUT_MS)
@@ -508,16 +509,17 @@ void drawBattPlot(int x, int y, int w, int h) {
   text("battery (V)", x, y);
   int top = y + 16, bot = y + h - 14;
   int px = x + 36, pw = w - 36, ph = bot - top;
-  int n = battHist.size();
-  if (n < 2) {
+  long now = System.currentTimeMillis(), t0 = now - WINDOW_MS, t1 = now;
+  int first = 0, n = battHist.size();
+  while (first < n && battHist.timeAt(first) < t0) first++;
+  if (n - first < 2) {
     textAlign(CENTER, CENTER);
-    text("collecting...", px + pw / 2, top + ph / 2);
+    text(n == 0 ? "collecting..." : "no data in the last 10 min", px + pw / 2, top + ph / 2);
     return;
   }
   float lo = Float.MAX_VALUE, hi = -Float.MAX_VALUE;
-  for (int i = 0; i < n; i++) { lo = min(lo, battHist.valueAt(i)); hi = max(hi, battHist.valueAt(i)); }
+  for (int i = first; i < n; i++) { lo = min(lo, battHist.valueAt(i)); hi = max(hi, battHist.valueAt(i)); }
   if (hi - lo < 0.1) { float mid = (hi + lo) / 2; lo = mid - 0.05; hi = mid + 0.05; }
-  long t0 = battHist.timeAt(0), t1 = Math.max(System.currentTimeMillis(), battHist.timeAt(n - 1) + 1);
 
   stroke(EDGE);
   strokeWeight(1);
@@ -538,8 +540,10 @@ void drawBattPlot(int x, int y, int w, int h) {
   strokeWeight(1.5);
   noFill();
   beginShape();
-  for (int i = 0; i < n; i++)
-    vertex(map(battHist.timeAt(i), t0, t1, px, px + pw), map(battHist.valueAt(i), lo, hi, bot, top));
+  // Epoch ms (~1.7e12) loses ~2 min of resolution as a float, so map offsets from t0 instead.
+  float span = (float)(t1 - t0);
+  for (int i = first; i < n; i++)
+    vertex(px + pw * (float)(battHist.timeAt(i) - t0) / span, map(battHist.valueAt(i), lo, hi, bot, top));
   vertex(px + pw, map(b, lo, hi, bot, top));   // held flat to now
   endShape();
   noStroke();
@@ -655,17 +659,25 @@ float niceStep(float range) {
 void drawChart(int x, int y, int w, int h, String title, FloatRing[] s, color[] c, String[] names) {
   panel(x, y, w, h, title);
   float px = x + 60, py = y + 30, pw = w - 72, ph = h - 40;
+  long now = System.currentTimeMillis();
+  int first = histT.firstAtOrAfter(now - WINDOW_MS);
   float lo = Float.MAX_VALUE, hi = -Float.MAX_VALUE;
   boolean any = false;
-  for (FloatRing r : s) {
-    if (r.valid() < 2) continue;
-    lo = min(lo, r.min()); hi = max(hi, r.max());
-    any = true;
+  boolean[] has = new boolean[s.length];
+  for (int k = 0; k < s.length; k++) {
+    int cnt = 0;
+    for (int i = first; i < s[k].size(); i++) {
+      float val = s[k].get(i);
+      if (Float.isNaN(val)) continue;
+      lo = min(lo, val); hi = max(hi, val); cnt++;
+    }
+    has[k] = cnt >= 2;
+    any |= has[k];
   }
   if (!any) {
     fill(DIM);
     textAlign(CENTER, CENTER);
-    text("no data", x + w / 2, y + h / 2);
+    text("no data in the last 10 min", x + w / 2, y + h / 2);
     return;
   }
   if (hi - lo < 1) { hi += 0.5; lo -= 0.5; }
@@ -679,6 +691,12 @@ void drawChart(int x, int y, int w, int h, String title, FloatRing[] s, color[] 
   stroke(EDGE);
   line(px, py, px, py + ph);
   line(px, py + ph, px + pw, py + ph);
+  textFont(monoSmall);
+  textAlign(LEFT, TOP);
+  text("-10 min", px + 2, py + ph + 1);
+  textAlign(RIGHT, TOP);
+  text("now", px + pw, py + ph + 1);
+  textFont(mono);
   if (lo < 0 && hi > 0) {
     float zy = map(0, lo, hi, py + ph, py);
     line(px, zy, px + pw, zy);
@@ -688,7 +706,7 @@ void drawChart(int x, int y, int w, int h, String title, FloatRing[] s, color[] 
   float lx = x + w - 12;
   textAlign(RIGHT, TOP);
   for (int i = s.length - 1; i >= 0; i--) {
-    if (s[i].valid() < 2) continue;
+    if (!has[i]) continue;
     fill(c[i]);
     text(names[i], lx, y + 8);
     lx -= textWidth(names[i]) + 6;
@@ -697,26 +715,43 @@ void drawChart(int x, int y, int w, int h, String title, FloatRing[] s, color[] 
     lx -= 22;
   }
 
-  for (int i = 0; i < s.length; i++) if (s[i].valid() >= 2) plotSeries(s[i], c[i], px, py, pw, ph, lo, hi);
+  for (int i = 0; i < s.length; i++) if (has[i]) plotSeries(s[i], c[i], first, now, px, py, pw, ph, lo, hi);
   noStroke();
 }
 
 // NaN samples break the line.
-void plotSeries(FloatRing s, color c, float px, float py, float pw, float ph, float lo, float hi) {
+// x is time: now - WINDOW_MS at the left edge, now at the right. Each pixel column draws the min and
+// max of its samples, so a 10 Hz spike (e.g. boost acceleration) still shows. NaN samples break the line.
+void plotSeries(FloatRing s, color c, int first, long now, float px, float py, float pw, float ph, float lo, float hi) {
   stroke(c);
   strokeWeight(1.5);
   noFill();
   boolean open = false;
   int n = s.size();
-  for (int i = 0; i < n; i++) {
-    float val = s.get(i);
+  long t0 = now - WINDOW_MS;
+  int col = -1;
+  float cMin = 0, cMax = 0;
+  long prevT = 0;
+  for (int i = first; i <= n; i++) {
+    float val = i < n ? s.get(i) : Float.NaN;
+    long ti = i < n ? histT.get(i) : 0;
+    boolean gap = i < n && i > first && ti - prevT > 2000;   // no packets for 2 s: break the line
+    prevT = ti;
+    int ci = i < n ? (int)((ti - t0) * (double)pw / WINDOW_MS) : -2;
+    if (col >= 0 && (ci != col || Float.isNaN(val) || gap)) {   // flush the finished column
+      if (!open) { beginShape(); open = true; }
+      float sx = px + col;
+      vertex(sx, map(cMin, lo, hi, py + ph, py));
+      if (cMax != cMin) vertex(sx, map(cMax, lo, hi, py + ph, py));
+      col = -1;
+    }
+    if (gap && open) { endShape(); open = false; }
     if (Float.isNaN(val)) {
       if (open) { endShape(); open = false; }
       continue;
     }
-    if (!open) { beginShape(); open = true; }
-    float sx = px + pw * i / (float)(HISTORY - 1);
-    vertex(sx, map(val, lo, hi, py + ph, py));
+    if (col < 0) { col = ci; cMin = cMax = val; }
+    else { cMin = min(cMin, val); cMax = max(cMax, val); }
   }
   if (open) endShape();
   strokeWeight(1);
