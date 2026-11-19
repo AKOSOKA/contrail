@@ -119,22 +119,28 @@ and you just put it back down.
 This must be done **after** `accel6`, and re-done whenever `accel6` is re-run (re-running
 `accel6` clears it).
 
-1. Type `adxlscale`. It runs for 40 s (`adxlscale 60` for longer).
-2. Hold the board firmly and **shake it back and forth in straight lines**: a sharp wrist shake,
-   like shaking down a thermometer. Spend roughly equal time shaking along each of the board's
-   three axes.
-3. Don't twist it or swing it in an arc. Samples taken while it's rotating faster than 90 °/s
+1. Type `adxlscale x`. For 20 s, **shake the board back and forth in straight lines along its X
+   axis** (`adxlscale x 30` for longer). Then do `adxlscale y` and `adxlscale z`. Or type plain
+   `adxlscale` to do all three axes in one 40 s run.
+2. Grip the board firmly (or tape it to something rigid) and use short, fast strokes of about
+   10 cm with a hard stop at each end: the stop is what makes the g. Aim for 5 to 14 g peaks
+   (the screen shows `PEAK`). Gentle shaking under 2 g is thrown away and very light shaking
+   fails the 3% match even when it is counted.
+3. Lock your wrist and move from the elbow. Samples taken while it's rotating faster than 90 °/s
    are thrown away.
 4. The screen shows a running count per ADXL375 axis (`X41 Y12 Z3`). Each axis needs at least
-   40. If one is low, shake more along that axis.
+   40. **Counts add up across runs**, so a run that only gets one or two axes is kept: the fit
+   happens once all three reach 40, and the run that gets there prints the result. The collected
+   data is dropped when `accel6` is re-run, after a pass, or with `adxlscale reset`.
 5. At the end it prints the scale factors and how well the two sensors now agree:
    ```
    scale factors x1.0213  y0.9874  z1.0342
    RMS |a| mismatch vs LSM6DSO32: 3.80% before, 0.90% after
    PASS: folded into the ADXL375 calibration.
    ```
-6. If it says `FAIL`, nothing is saved. Usually it just needs harder or longer shaking on the axis
-   it names.
+6. If it says `KEPT` / `NEED: z`, run `adxlscale z`. If it says `FAIL` (mismatch over 3%),
+   nothing is saved but the data is kept: another harder run on any axis adds better data, or
+   `adxlscale reset` starts clean.
 
 ### Step 5: gyro bias (`gyro`)
 
@@ -380,7 +386,9 @@ ignored, and the board needs recalibrating. Version 2 added the ADXL375 scale-ma
 | `scan` | | I2C scan and sensor ID check |
 | `fs <g> <dps>` | chip maximum (16 2000 on the LSM6DS3) | IMU ranges to calibrate at; leave at the default |
 | `accel6` | | 6-position accelerometer calibration, both sensors |
-| `adxlscale [s]` | 40 s | ADXL375 scale match against the LSM6DSO32 |
+| `adxlscale [s]` | 40 s | ADXL375 scale match against the IMU, all axes in one run |
+| `adxlscale x\|y\|z [s]` | 20 s | Same, one axis per run; data adds up across runs until all three have 40 blocks |
+| `adxlscale reset` | | Drop the collected shake data |
 | `gyro [s]` | 30 s | Gyro bias |
 | `verify [s]` | 3 s | Check the stored calibration |
 | `baro [s]` | 60 s | Barometer bench test |

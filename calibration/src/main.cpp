@@ -223,7 +223,9 @@ static void cmdHelp() {
         "\nRocket logger calibration tool. Press Enter to abort a running procedure.\n"
         "  scan                 I2C scan and sensor ID check\n"
         "  accel6               guided 6-position accel calibration (LSM6DSO32 + ADXL375)\n"
-        "  adxlscale [s]        match ADXL375 scale to the LSM6DSO32 while you shake the board (default 40 s)\n"
+        "  adxlscale [s]        match ADXL375 scale to the IMU while you shake the board (default 40 s)\n"
+        "  adxlscale x|y|z [s]  same, one axis at a time (default 20 s); data adds up across runs\n"
+        "  adxlscale reset      drop the collected shake data and start over\n"
         "  gyro [s]             gyro bias capture, board motionless (default 30 s)\n"
         "  baro [s]             barometer ground pressure / noise / drift test (default 60 s)\n"
         "  verify [s]           check stored calibration in the current pose (default 3 s)\n"
@@ -464,22 +466,56 @@ static void cmdAccel6() {
 //     |a_lsm|^2 = sx^2 hx^2 + sy^2 hy^2 + sz^2 hz^2      (h = ADXL after its 6-position fit)
 // That is linear in s^2 and needs no knowledge of how the two chips are oriented relative to
 // each other. The result is folded into the stored ADXL matrix: M' = diag(s) M, b' = diag(s) b.
-static void cmdAdxlScale(float secs) {
-    if (!lsm.present() || !adxl.present()) { Serial.println("Needs both the LSM6DSO32 and the ADXL375 (run 'scan')."); return; }
+// Usable blocks are pooled across runs, so the three axes can be shaken in separate runs
+// ("adxlscale x", "adxlscale y", "adxlscale z") and the fit is made once every axis has enough.
+// The pool is only valid for the ADXL375 calibration it was collected under, so it is dropped
+// whenever that changes (accel6, clear, or a successful scale match).
+struct ScalePool {
+    double AtA[4][4];
+    double Aty[4];
+    uint32_t used, kept, axisHits[3];
+    float adxlM[9], adxlB[3];   // ADXL calibration the blocks were taken with
+    bool active;
+};
+static ScalePool pool;
+static float keepH[6000][3], keepL[6000];   // pooled blocks kept for the residual check
+
+static void poolReset() { memset(&pool, 0, sizeof(pool)); }
+
+static bool poolMatchesCal() {
+    return pool.active && !memcmp(pool.adxlM, cal.adxl.M, sizeof(pool.adxlM)) && !memcmp(pool.adxlB, cal.adxl.b, sizeof(pool.adxlB));
+}
+
+static void cmdAdxlScale(float secs, int focus) {
+    if (!lsm.present() || !adxl.present()) { Serial.println("Needs both the IMU and the ADXL375 (run 'scan')."); return; }
     if (!cal.lsm_acc.valid || !cal.adxl.valid) { Serial.println("Run 'accel6' first: this builds on both 6-position fits."); return; }
     if (secs < 10) secs = 10;
-    Serial.printf("\nADXL375 scale match: for %.0f s, shake the board firmly back and forth in straight lines,\n"
-                  "along each of its axes in turn (2-20 g; a sharp wrist shake is about right).\n"
-                  "Don't twist or swing it in an arc: rotation is rejected. Press Enter to stop early.\n", secs);
+    if (!poolMatchesCal()) {
+        poolReset();
+        pool.active = true;
+        memcpy(pool.adxlM, cal.adxl.M, sizeof(pool.adxlM));
+        memcpy(pool.adxlB, cal.adxl.b, sizeof(pool.adxlB));
+    }
+    if (focus >= 0)
+        Serial.printf("\nADXL375 scale match, %c axis: for %.0f s, shake the board firmly back and forth in straight lines\n"
+                      "along its %c axis (2-14 g; short, sharp strokes with a hard stop at each end).\n",
+                      "XYZ"[focus], secs, "XYZ"[focus]);
+    else
+        Serial.printf("\nADXL375 scale match: for %.0f s, shake the board firmly back and forth in straight lines,\n"
+                      "along each of its axes in turn (2-14 g; short, sharp strokes with a hard stop at each end).\n", secs);
+    Serial.printf("Don't twist or swing it in an arc: rotation is rejected. Press Enter to stop early.\n"
+                  "Blocks so far (kept between runs): X %lu, Y %lu, Z %lu (need %d each). 'adxlscale reset' starts over.\n",
+                  (unsigned long)pool.axisHits[0], (unsigned long)pool.axisHits[1], (unsigned long)pool.axisHits[2],
+                  SCALE_MIN_BLOCKS);
     const float maxG = min(SCALE_MAX_G, lsm.accFsG * 0.875f);   // stay below the IMU's clip
     lsm.setOdr(SCALE_ODR_HZ);
     adxl.setOdr(800);
 
-    double AtA[4][4] = {{0}}, Aty[4] = {0};
-    // keep blocks for the residual check (40 s at ~104 blocks/s)
-    static float keepH[4200][3], keepL[4200];
-    uint32_t used = 0, kept = 0, blocks = 0, rotated = 0, outOfRange = 0;
-    uint32_t axisHits[3] = {0, 0, 0};
+    double (&AtA)[4][4] = pool.AtA;
+    double (&Aty)[4] = pool.Aty;
+    uint32_t &kept = pool.kept;
+    uint32_t (&axisHits)[3] = pool.axisHits;
+    uint32_t used = 0, blocks = 0, rotated = 0, outOfRange = 0;
     float peak = 0;
     float sumH[3] = {0, 0, 0}, sumL[3] = {0, 0, 0}, maxRate = 0;
     int inBlock = 0;
@@ -518,6 +554,7 @@ static void cmdAdxlScale(float secs) {
             Aty[i] += row[i] * 1.0;          // target |L|^2 * w = 1
         }
         used++;
+        pool.used++;
         float hm2 = H[0] * H[0] + H[1] * H[1] + H[2] * H[2];
         for (int i = 0; i < 3; i++) if (H[i] * H[i] > 0.5f * hm2) axisHits[i]++;
         if (kept < sizeof(keepL) / sizeof(keepL[0])) { memcpy(keepH[kept], H, sizeof(H)); keepL[kept] = lm; kept++; }
@@ -528,25 +565,38 @@ static void cmdAdxlScale(float secs) {
             snprintf(l1, sizeof(l1), "X%lu Y%lu Z%lu", (unsigned long)axisHits[0], (unsigned long)axisHits[1], (unsigned long)axisHits[2]);
             snprintf(l2, sizeof(l2), "PEAK %.1fg", peak);
             snprintf(l3, sizeof(l3), "%lus LEFT", (unsigned long)(secs - (millis() - start) / 1000));
-            screen("ADXL SCALE", "SHAKE AXES", l1, l2, l3);
+            char l0[16];
+            if (focus >= 0) snprintf(l0, sizeof(l0), "SHAKE ALONG %c", "XYZ"[focus]);
+            else snprintf(l0, sizeof(l0), "SHAKE AXES");
+            screen("ADXL SCALE", l0, l1, l2, l3);
         }
     }
     lsm.setOdr(SAMPLE_HZ);
     adxl.setOdr(SAMPLE_HZ);
 
-    Serial.printf("  %lu blocks: %lu usable, %lu rotating too fast, %lu outside %.0f-%.0f g. Peak %.1f g\n",
+    Serial.printf("  this run: %lu blocks, %lu usable, %lu rotating too fast, %lu outside %.0f-%.0f g. Peak %.1f g\n",
                   (unsigned long)blocks, (unsigned long)used, (unsigned long)rotated, (unsigned long)outOfRange,
                   SCALE_MIN_G, maxG, peak);
-    Serial.printf("  usable blocks dominated by each ADXL axis: X %lu, Y %lu, Z %lu (need %d each)\n",
+    Serial.printf("  pooled usable blocks by ADXL axis: X %lu, Y %lu, Z %lu (need %d each)\n",
                   (unsigned long)axisHits[0], (unsigned long)axisHits[1], (unsigned long)axisHits[2], SCALE_MIN_BLOCKS);
     bool enough = true;
+    char missing[8] = "";
     for (int i = 0; i < 3; i++) if (axisHits[i] < (uint32_t)SCALE_MIN_BLOCKS) {
-        Serial.printf("  not enough shaking along ADXL %c\n", "XYZ"[i]);
         enough = false;
+        size_t n = strlen(missing);
+        missing[n] = "xyz"[i];
+        missing[n + 1] = 0;
+    }
+    if (!enough) {
+        Serial.printf("  Kept. Still needed on: %s. Run e.g. 'adxlscale %c' to add that axis.\n", missing, missing[0]);
+        char l2[20];
+        snprintf(l2, sizeof(l2), "NEED: %s", missing);
+        screen("ADXL SCALE", "KEPT", l2, "RUN AGAIN", "");
+        return;
     }
     double q[4];
-    if (!enough || !solveN(AtA, Aty, q, 3) || q[0] <= 0 || q[1] <= 0 || q[2] <= 0) {
-        Serial.println("  FAIL: not enough usable motion on every axis, nothing saved. Run it again with harder straight shakes.");
+    if (!solveN(AtA, Aty, q, 3) || q[0] <= 0 || q[1] <= 0 || q[2] <= 0) {
+        Serial.println("  FAIL: the pooled data doesn't give a solution. 'adxlscale reset' and shake again.");
         screen("ADXL SCALE", "FAIL", "SHAKE MORE", "", "");
         return;
     }
@@ -567,7 +617,8 @@ static void cmdAdxlScale(float secs) {
     if (!sane) Serial.println("  a factor is outside 0.85-1.15, which is beyond the ADXL375 datasheet tolerance: check mounting / wiring");
     bool ok = sane && after < SCALE_PASS_RMS;
     if (!ok) {
-        Serial.printf("  FAIL (limit %.0f%% RMS): nothing saved.\n", 100 * SCALE_PASS_RMS);
+        Serial.printf("  FAIL (limit %.0f%% RMS): nothing saved. The blocks are kept: harder shakes (5-14 g) on any axis\n"
+                      "  add better data, or 'adxlscale reset' to start over.\n", 100 * SCALE_PASS_RMS);
         screen("ADXL SCALE", "FAIL", "NOT SAVED", "SEE SERIAL", "");
         return;
     }
@@ -578,6 +629,7 @@ static void cmdAdxlScale(float secs) {
     }
     cal.adxl_scale_valid = 1;
     cal.adxl_scale_rms = after;
+    poolReset();   // the ADXL calibration just changed
     Serial.println("  PASS: folded into the ADXL375 calibration.");
     saveCal();
     char l1[20];
@@ -888,7 +940,12 @@ static void handleLine(char *line) {
     if (!strcmp(cmd, "help") || !strcmp(cmd, "?")) cmdHelp();
     else if (!strcmp(cmd, "scan")) cmdScan();
     else if (!strcmp(cmd, "accel6")) cmdAccel6();
-    else if (!strcmp(cmd, "adxlscale")) cmdAdxlScale(a1 ? atof(a1) : 40);
+    else if (!strcmp(cmd, "adxlscale")) {
+        int focus = a1 && a1[1] == 0 ? (strchr("xX", a1[0]) ? 0 : strchr("yY", a1[0]) ? 1 : strchr("zZ", a1[0]) ? 2 : -1) : -1;
+        if (a1 && !strcmp(a1, "reset")) { poolReset(); Serial.println("ADXL375 scale-match data cleared."); }
+        else if (focus >= 0) cmdAdxlScale(a2 ? atof(a2) : 20, focus);
+        else cmdAdxlScale(a1 ? atof(a1) : 40, -1);
+    }
     else if (!strcmp(cmd, "gyro")) cmdGyro(a1 ? atof(a1) : 30);
     else if (!strcmp(cmd, "baro")) cmdBaro(a1 ? atof(a1) : 60);
     else if (!strcmp(cmd, "verify")) cmdVerify(a1 ? atof(a1) : 3);
