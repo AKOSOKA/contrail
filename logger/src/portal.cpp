@@ -93,7 +93,7 @@ static void handleStatus() {
     auto sensor = [&](const SensorHealth &h) {
         char b[128];
         snprintf(b, sizeof(b), "{\"present\":%d,\"ok\":%d,\"reads\":%lu,\"errors\":%lu,\"gap_ms\":%.1f}", h.present,
-                 h.present && now - h.lastOkMs < 500, (unsigned long)h.reads, (unsigned long)h.errors, h.maxGapUs / 1000.0);
+                 sensorFresh(h, now), (unsigned long)h.reads, (unsigned long)h.errors, h.maxGapUs / 1000.0);
         return String(b);
     };
     const char *logStatus = !flightLog.ok() ? "NO PARTITION" : flightLog.erasing() ? "ERASING" : flightLog.full() ? "FULL"

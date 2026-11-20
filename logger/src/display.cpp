@@ -55,7 +55,7 @@ static void line(int row, const char *fmt, ...) {
 void displayUpdate(uint32_t nowMs) {
     AppState a = appCopy();
     const EstimatorSnapshot &s = a.snap;
-    auto ok = [&](const SensorHealth &h) { return h.present && nowMs - h.lastOkMs < 500; };
+    auto ok = [&](const SensorHealth &h) { return sensorFresh(h, nowMs); };
 
     // Row 0: flight state + LoRa link
     line(0, "%-6s LK:%s", flightStateName(s.state), a.link.up ? "UP" : (a.link.radioOk ? "--" : "!!"));
@@ -69,7 +69,7 @@ void displayUpdate(uint32_t nowMs) {
     if (!a.hImu.present) line(2, "NO IMU!");
     else if (s.state == STATE_CALIBRATION)
         line(2, s.still ? "HOLD STILL%2us" : "KEEP STILL", (unsigned)((1.0f - s.cal_progress) * 10 + 0.99f));
-    else line(2, "H%5.0f V%4.0f", s.h, s.v);
+    else line(2, "H%5ld V%4ld", (long)lroundf(s.h), (long)lroundf(s.v));   // integers: no "-0" flicker at rest
 
     // Row 3: battery + flash log
     char fl[8];

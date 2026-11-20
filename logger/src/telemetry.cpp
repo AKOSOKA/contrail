@@ -76,7 +76,7 @@ static void buildPacket(TelemetryPacket &p, uint32_t nowMs) {
     app.highgPeak = 0;   // peak is per packet
     portEXIT_CRITICAL(&gLock);
 
-    auto fresh = [&](const SensorHealth &h) { return h.present && nowMs - h.lastOkMs < 500; };
+    auto fresh = [&](const SensorHealth &h) { return sensorFresh(h, nowMs); };
     p.magic = PACKET_MAGIC;
     p.version = PACKET_VERSION;
     p.type = PACKET_TYPE_TELEMETRY;

@@ -16,6 +16,14 @@ struct SensorHealth {
     uint32_t lastOkUs = 0;
 };
 
+// True if the sensor is present and gave a good read within maxAgeMs of nowMs.
+// The sensor task can stamp lastOkMs a little after the caller took nowMs, so the
+// difference is taken as signed: a read that is newer than nowMs counts as fresh
+// instead of wrapping to ~49 days old.
+inline bool sensorFresh(const SensorHealth &h, uint32_t nowMs, uint32_t maxAgeMs = 500) {
+    return h.present && (int32_t)(nowMs - h.lastOkMs) < (int32_t)maxAgeMs;
+}
+
 struct ImuRaw   { float ax, ay, az; float gx, gy, gz; float tempC; };  // g, dps
 struct HighGRaw { float ax, ay, az; };                                 // g
 struct BaroRaw  { float pressurePa; float tempC; };
