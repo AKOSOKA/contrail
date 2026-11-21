@@ -1,0 +1,64 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Flight 1 Report</title>
+<style>
+@page{size:A4;margin:14mm 15mm}
+body{font-family:"Helvetica Neue",Arial,sans-serif;font-size:9.4pt;line-height:1.36;color:#111;margin:0}
+h1{font-size:16pt;margin:0 0 1mm}
+.sub{color:#555;font-size:8.8pt;margin-bottom:3mm}
+h2{font-size:11pt;margin:4mm 0 1.5mm;border-bottom:1px solid #ccc;padding-bottom:0.8mm}
+p{margin:0 0 2mm;text-align:justify}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:2mm 3mm;margin-top:2mm}
+.grid figure{margin:0}.grid img{width:100%;border:1px solid #e3e3e3}
+figcaption{font-size:7.8pt;color:#444;margin-top:0.5mm}
+table{border-collapse:collapse;font-size:8.6pt;margin:1mm 0 2mm;width:100%}
+td,th{border:1px solid #ccc;padding:0.8mm 1.6mm;text-align:left}th{background:#f2f2f0}
+ul{margin:0 0 2mm 4.5mm;padding:0}li{margin-bottom:0.8mm}
+.pb{break-before:page}
+</style></head><body>
+<h1>Flight 1 Report: Lower Airframe Failure at Max-Q</h1>
+<div class="sub">21 November 2026 · 38 mm dual-deploy rocket · RRC3+ altimeter (deployment) · Heltec Wireless Tracker data logger (LSM6DS3 IMU, ADXL375 high-g, BMP280 baro) in the av-bay</div>
+
+<h2>Summary</h2>
+<p>The rocket left the rail under a very hard motor, accelerating at about 34–51 g (41 g average) for a 0.78 s burn. It reached an estimated peak velocity of about 270–280 m/s (Mach ~0.8) right at burnout. At T+0.785 s, at maximum dynamic pressure (~40–45 kPa) and roughly 100 m above the pad, the lower airframe folded at a crease. The upper section (av-bay and nose cone, carrying the logger and RRC3+) separated and tumbled. It coasted to an apogee of about 190–210 m (RRC3+: 191 m / 627 ft) at around T+3 s. It then fell without a parachute at a steady ~19 m/s and struck the ground at T+15.6 s with a 231 g impact. The lower airframe came down separately under its chute.</p>
+<p>The onboard flight log (100 Hz) shows the problem building from liftoff, not starting at max-q. There was a steady sideways force of ~1.6 g against the thrust while the rocket was still slow, and the nose turned about 30° off the launch line in the first 0.4 s. Then came a roll oscillation at ~8.6 Hz whose amplitude grew with speed (±300 → ±1900 dps → beyond the gyro's ±2000 dps range), alongside a sideways load that grew in step with dynamic pressure, from ~3 g to over 16 g. The root cause is a crease in the lower body tube, made before the previous flight by force-fitting a friction-fit motor mount. Wind on the day made it worse.</p>
+
+<div class="grid">
+<figure><img src="img/1_altitude.png"><figcaption><b>Fig 1. Altitude.</b> IMU-integrated height (band = ADXL scale 0.8–1.0) vs logger baro and RRC3+ apogee. The early baro spike is suction and filter lag, not real height.</figcaption></figure>
+<figure><img src="img/4_velocity.png"><figcaption><b>Fig 2. Velocity.</b> Peak ~277 m/s at T+0.78 s, then rapid loss of speed as the separated section tumbles. Dashed line: IMU alone (clipped, lower bound).</figcaption></figure>
+<figure><img src="img/2_accel_nose_axis.png"><figcaption><b>Fig 3. Acceleration along the nose axis.</b> The ADXL375 shows a 50 g ignition spike, a 51 g peak at T+0.56 s and a 41 g average. The LSM6DS3 is pinned at its 16 g limit for the whole burn.</figcaption></figure>
+<figure><img src="img/3_roll_rate.png"><figcaption><b>Fig 4. Roll rate.</b> A ~8.6 Hz oscillation grows with speed until the gyro clips at ±2000 dps, before separation at T+0.79 s.</figcaption></figure>
+</div>
+
+<h2>Why it failed</h2>
+<p>The crease left the lower airframe slightly bent and the motor slightly cocked, so the thrust line ran about 2.5–3° off the rocket's long axis (1.6 g sideways vs ~35 g axial in the first 0.3 s, when aerodynamic forces were still negligible). At low speed the fins could not correct this. Together with weathercocking off the rail in the wind, it pitched the nose roughly 30° off the launch line by T+0.4 s. From then on the bent airframe flew at a fixed trim angle of attack. The sideways load grew in proportion to dynamic pressure (about 0.45 g per kPa all the way up), so the bending moment on the crease grew with the square of the speed. The growing roll oscillation is consistent with an asymmetric, bent airframe flying at an angle of attack.</p>
+<p>At the same time, the tube was carrying 35–50 g of axial compression from the motor. The crease was already the weakest point in the airframe, and at ~40 kPa (T+0.785 s) the combined bending and compression folded it. All gyro and accelerometer axes saturate at that instant and the nose-axis acceleration flips sign, because thrust no longer reached the upper section. The end-over-end tumbling and the 262 g separation shock follow. The RRC3+ charges fired at apogee and at 500 ft into a section with no recovery gear attached, which is why the logger saw no deployment shocks and a steady free-fall descent.</p>
+
+<h2>Calibration issues and how the data were adjusted</h2>
+<ul>
+<li><b>Calibration before flight (19 Nov):</b>
+  <ul>
+  <li><b>LSM6DS3:</b> failed the 0.01 g squareness check (0.022 g, no square jig) and was saved anyway.</li>
+  <li><b>ADXL375:</b> needed a large −0.80 g X-axis offset correction. The scale-matching step (<i>adxlscale</i>) was abandoned after repeated 3–4% mismatches, with pooled factors of 0.96–0.98, meaning the ADXL reads ~2–4% high.</li>
+  <li><b>I²C bus:</b> intermittent errors during handling suggested a loose wire.</li>
+  </ul></li>
+<li><b>On the flight boot:</b> the logger reported <i>cal_lsm=0</i> (LSM6DS3 calibration not applied), <i>cal_adxl=1</i> (ADXL calibration applied), and no valid power-on temperature, so the baro used the 15 °C default.</li>
+<li><b>Sensor limits:</b> the LSM6DS3 (±16 g) clipped for the whole burn, so only the ADXL375 measured thrust. The gyro (±2000 dps) clipped from T+0.66 s, so attitude after that is unknown. The baro lags heavily in boost (its filter is set to IIR×16) and was disturbed by airflow after separation. The logger's live estimate (and the radio telemetry) therefore under-read the speed badly, showing 87 m/s instead of ~270 m/s.</li>
+<li><b>Adjustment to match the RRC3+:</b> velocity and height were found by integrating the ADXL375 along the nose axis during the burn, then integrating the measured deceleration after separation until the speed reached zero. Taken as calibrated, the ADXL gives a 300 m/s peak and a ~255–265 m apogee, well above the RRC3+'s 191 m. Scaling the ADXL by <b>0.9</b> brings the integrated apogee to ~205 m at T+3 s, between the RRC3+ (191 m) and the logger baro plateau (~213 m). That scaling is what the plots and headline numbers use.</li>
+</ul>
+
+<table>
+<tr><th>Quantity</th><th>Value (ADXL ×0.9)</th><th>Range (×0.8 – ×1.0)</th></tr>
+<tr><td>Peak acceleration (thrust, nose axis)</td><td>~46 g (51 g raw)</td><td>41–51 g</td></tr>
+<tr><td>Peak velocity, at T+0.78 s</td><td>~277 m/s (Mach 0.81)</td><td>245–308 m/s</td></tr>
+<tr><td>Height at separation</td><td>~100 m</td><td>90–115 m</td></tr>
+<tr><td>Apogee</td><td>~205 m at T+3.0 s</td><td>170–255 m (RRC3+: 191 m)</td></tr>
+<tr><td>Peak roll rate</td><td colspan="2">≥2294 dps (6.4 rev/s), gyro saturated; 1905 dps last unclipped</td></tr>
+</table>
+
+<h2>Caveats</h2>
+<ul>
+<li><b>The 0.9 factor is fitted, not measured.</b> It is 2–3× larger than the 2–4% error the calibration suggested. The extra may come from vibration in the high-g data, the board's mounting angle, the sensor sitting off the spin axis while tumbling (the ADXL read ~13% above the LSM6DS3 when both were in range), or errors in the reference itself.</li>
+<li><b>The flight path is assumed vertical.</b> In reality the nose turned ~30° off the launch line early and the section tumbled after separation. Without usable attitude after T+0.66 s the gravity and drag terms are approximate, which affects both the fitted scale and the apogee time.</li>
+<li><b>The RRC3+ altitude is also a barometric reading.</b> It may have been affected by airflow over its vent holes on a tumbling section, so matching to it does not guarantee accuracy. The logger's baro was uncorrected for temperature (15 °C default).</li>
+<li><b>Several numbers are lower bounds:</b> peak roll rate, peak tumble rate and peak shock loads all exceeded the sensor ranges. Treat velocity and apogee as ±10–15%.</li>
+</ul>
+</body></html>
