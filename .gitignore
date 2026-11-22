@@ -1,3 +1,4 @@
 .DS_Store
 ground_station_gui/logs/
 ground_station_gui/tiles/
+logger/logs/
