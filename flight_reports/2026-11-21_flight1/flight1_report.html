@@ -1,7 +1,7 @@
 <!doctype html><html><head><meta charset="utf-8"><title>Flight 1 Report</title>
 <style>
-@page{size:A4;margin:14mm 15mm}
-body{font-family:"Helvetica Neue",Arial,sans-serif;font-size:9.4pt;line-height:1.36;color:#111;margin:0}
+@page{size:A4;margin:12mm 14mm}
+body{font-family:"Helvetica Neue",Arial,sans-serif;font-size:9.2pt;line-height:1.33;color:#111;margin:0}
 h1{font-size:16pt;margin:0 0 1mm}
 .sub{color:#555;font-size:8.8pt;margin-bottom:3mm}
 h2{font-size:11pt;margin:4mm 0 1.5mm;border-bottom:1px solid #ccc;padding-bottom:0.8mm}
@@ -29,7 +29,7 @@ ul{margin:0 0 2mm 4.5mm;padding:0}li{margin-bottom:0.8mm}
 </div>
 
 <h2>Why it failed</h2>
-<p>The crease left the lower airframe slightly bent and the motor slightly cocked, so the thrust line ran about 2.5–3° off the rocket's long axis (1.6 g sideways vs ~35 g axial in the first 0.3 s, when aerodynamic forces were still negligible). At low speed the fins could not correct this. Together with weathercocking off the rail in the wind, it pitched the nose roughly 30° off the launch line by T+0.4 s. From then on the bent airframe flew at a fixed trim angle of attack. The sideways load grew in proportion to dynamic pressure (about 0.45 g per kPa all the way up), so the bending moment on the crease grew with the square of the speed. The growing roll oscillation is consistent with an asymmetric, bent airframe flying at an angle of attack.</p>
+<p>The crease left the lower airframe slightly bent and the motor slightly cocked, so the thrust line ran about 2.5–3° off the rocket's long axis (1.6 g sideways vs ~35 g axial in the first 0.3 s, when aerodynamic forces were still negligible). At low speed the fins could not correct this. Together with weathercocking off the rail in the wind (the rail was pointed south-west into the wind, at roughly 13° ± 3° from vertical: not measured on the day, but estimated from the calibrated LSM6DS3 gravity reading on the pad), it pitched the nose roughly 30° off the launch line by T+0.4 s. From then on the bent airframe flew at a fixed trim angle of attack. The sideways load grew in proportion to dynamic pressure (about 0.45 g per kPa all the way up), so the bending moment on the crease grew with the square of the speed. The growing roll oscillation is consistent with an asymmetric, bent airframe flying at an angle of attack.</p>
 <p>At the same time, the tube was carrying 35–50 g of axial compression from the motor. The crease was already the weakest point in the airframe, and at ~40 kPa (T+0.785 s) the combined bending and compression folded it. All gyro and accelerometer axes saturate at that instant and the nose-axis acceleration flips sign, because thrust no longer reached the upper section. The end-over-end tumbling and the 262 g separation shock follow. Flight video shows that both recovery events worked: the separation charge going off in the air near apogee, then the line cutter firing on the way down and the parachute opening. That parachute brought the lower airframe down. The av-bay and nose, carrying the logger, were no longer attached to it, which is why the logger saw no deployment shocks and a steady free-fall descent.</p>
 
 <h2>Calibration issues and how the data were adjusted</h2>
