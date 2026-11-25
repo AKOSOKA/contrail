@@ -228,6 +228,8 @@ static void cmdHelp() {
         "  adxlscale reset      drop the collected shake data and start over\n"
         "  gyro [s]             gyro bias capture, board motionless (default 30 s)\n"
         "  baro [s]             barometer ground pressure / noise / drift test (default 60 s)\n"
+        "  align [n]            airframe alignment: nose up, then n roll positions in a cradle (default 4)\n"
+        "  align show | clear   print / erase the stored airframe alignment\n"
         "  verify [s]           check stored calibration in the current pose (default 3 s)\n"
         "  live                 stream raw + calibrated sensor values at 10 Hz\n"
         "  bus [s] [lsm] [adxl] [bmp]  I2C load test at given rates in Hz (default 5 s, 833 800 100)\n"
@@ -873,6 +875,203 @@ static void cmdBus(float secs, uint16_t lsmHz, uint16_t adxlHz, uint16_t bmpHz) 
     if (adxl.present()) adxl.setOdr(SAMPLE_HZ);
 }
 
+
+// ---------------------------------------------------------------------------
+// Airframe alignment (docs/CALIBRATION.md "Airframe alignment").
+// Step 1: rocket standing nose up, roughly vertical: only used to tell nose from tail.
+// Step 2: rocket lying in a cradle (V-block or the printed alignment tool) and rolled about its
+// own long axis to N positions. Every gravity reading then lies on a cone around the nose axis
+// (a flat circle if the cradle is level), so the nose axis is the normal of the plane through the
+// readings: the eigenvector of their covariance with the smallest eigenvalue. A cradle that slopes
+// along the rocket only shifts the plane, so it doesn't bias the axis (it is reported as slope).
+// Position 1 is also stored as the reference mark: the direction that faced straight up.
+static AlignCal alignCal;
+static bool alignHave = false;
+
+// Symmetric 3x3 eigen decomposition (cyclic Jacobi). Eigenvectors are the columns of V.
+static void eigSym3(double A[3][3], double w[3], double V[3][3]) {
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) V[i][j] = i == j;
+    for (int sweep = 0; sweep < 50; sweep++) {
+        double off = fabs(A[0][1]) + fabs(A[0][2]) + fabs(A[1][2]);
+        if (off < 1e-15) break;
+        for (int p = 0; p < 2; p++)
+            for (int q = p + 1; q < 3; q++) {
+                if (fabs(A[p][q]) < 1e-18) continue;
+                double th = (A[q][q] - A[p][p]) / (2 * A[p][q]);
+                double t = (th >= 0 ? 1 : -1) / (fabs(th) + sqrt(th * th + 1));
+                double c = 1 / sqrt(t * t + 1), sn = t * c;
+                for (int k = 0; k < 3; k++) {          // A = A J
+                    double akp = A[k][p], akq = A[k][q];
+                    A[k][p] = c * akp - sn * akq;
+                    A[k][q] = sn * akp + c * akq;
+                }
+                for (int k = 0; k < 3; k++) {          // A = J^T A
+                    double apk = A[p][k], aqk = A[q][k];
+                    A[p][k] = c * apk - sn * aqk;
+                    A[q][k] = sn * apk + c * aqk;
+                }
+                for (int k = 0; k < 3; k++) {          // V = V J
+                    double vkp = V[k][p], vkq = V[k][q];
+                    V[k][p] = c * vkp - sn * vkq;
+                    V[k][q] = sn * vkp + c * vkq;
+                }
+            }
+    }
+    for (int i = 0; i < 3; i++) w[i] = A[i][i];
+}
+
+static float angleDeg(const float a[3], const float b[3]) {
+    float d = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (mag3(a) * mag3(b));
+    return acosf(fmaxf(-1.0f, fminf(1.0f, d))) * 57.29578f;
+}
+
+static void printAlign(const AlignCal &a) {
+    if (!a.valid) { Serial.println("  airframe alignment: not done (logger uses nose = -Y)"); return; }
+    const float def[3] = {0, -1, 0};
+    Serial.printf("  airframe alignment: nose [%+.4f %+.4f %+.4f] (%.2f deg from -Y), mark [%+.3f %+.3f %+.3f],\n"
+                  "    %u positions, fit rms %.2f deg, cradle slope %+.2f deg\n",
+                  a.nose[0], a.nose[1], a.nose[2], angleDeg(a.nose, def), a.mark[0], a.mark[1], a.mark[2], a.positions,
+                  a.rms_deg, a.slope_deg);
+}
+
+static const float ALIGN_CAPTURE_S = 3.0f;   // per position, after a 1 s still window
+static const float ALIGN_PASS_RMS  = 0.5f;   // deg, readings off the fitted plane
+static const int   ALIGN_MAX_POS   = 12;
+
+// Wait until the IMU is still for 1 s, then average ALIGN_CAPTURE_S of calibrated accel.
+// accept(): decides whether the still pose is a new one. Returns false on abort.
+template <typename F>
+static bool alignCapture(float out[3], F accept) {
+    const uint32_t settleN = SAMPLE_HZ, captureN = (uint32_t)(ALIGN_CAPTURE_S * SAMPLE_HZ);
+    Stats3 g, a;
+    bool capturing = false;
+    for (;;) {
+        if (abortRequested()) return false;
+        waitForSample();
+        LsmSample s;
+        lsm.read(s);
+        float c[3], gc[3];
+        calApplyAccel(cal.lsm_acc, s.acc, c);
+        calApplyGyro(cal, s.gyro, gc);
+        g.add(gc);
+        a.add(c);
+        bool still = g.maxSd() < STILL_GYRO_DPS && a.maxSd() < STILL_LSM_G;
+        if (!capturing) {
+            if (g.n < settleN) continue;
+            float m[3];
+            a.meanf(m);
+            if (still && fabsf(mag3(m) - 1) < 0.1f && accept(m)) {
+                capturing = true;
+                Serial.printf("  capturing %.0f s, keep still...\n", ALIGN_CAPTURE_S);
+            }
+            g.reset(); a.reset();
+            continue;
+        }
+        if (g.n < captureN) continue;
+        if (!still) {
+            Serial.printf("  rejected: moved (gyro sd %.2f dps, accel sd %.4f g). Hold it still and try again.\n", g.maxSd(),
+                          a.maxSd());
+            capturing = false;
+            g.reset(); a.reset();
+            continue;
+        }
+        a.meanf(out);
+        return true;
+    }
+}
+
+static void cmdAlign(int positions) {
+    if (!lsm.present()) { Serial.println("LSM6DSO32 not found (run 'scan')."); return; }
+    if (positions < 3) positions = 3;
+    if (positions > ALIGN_MAX_POS) positions = ALIGN_MAX_POS;
+    if (!cal.lsm_acc.valid) Serial.println("Note: no accel calibration stored, run accel6 first for the best result.");
+    Serial.printf(
+        "\nAirframe alignment, %d roll positions. Assemble the rocket with the logger in its bay (motor optional).\n"
+        "Step 1: stand the rocket NOSE UP, roughly vertical (leaning in a corner is fine), and let go.\n"
+        "Press Enter to abort.\n", positions);
+    screen("ALIGN", "STEP 1", "NOSE UP", "LET GO", "");
+    float up[3];
+    if (!alignCapture(up, [](const float m[3]) { return true; })) return;
+    Serial.printf("  nose up: [%+.4f %+.4f %+.4f] g\n", up[0], up[1], up[2]);
+
+    Serial.printf(
+        "Step 2: lay the rocket in the cradle (V-block / printed alignment tool) with the reference mark (e.g. the\n"
+        "rail buttons) facing straight UP, and let go. Then roll it about its long axis to %d positions roughly\n"
+        "%d deg apart, letting go each time. Each one captures by itself once it is still.\n",
+        positions, 360 / positions);
+    float pos[ALIGN_MAX_POS][3];
+    int n = 0;
+    const float minSep = fminf(60.0f, 0.6f * 360.0f / positions);
+    while (n < positions) {
+        char l2[16];
+        snprintf(l2, sizeof(l2), "POS %d/%d", n + 1, positions);
+        screen("ALIGN", "STEP 2 ROLL", l2, n ? "ROLL + LET GO" : "MARK UP", "");
+        Serial.printf("  waiting for position %d/%d...\n", n + 1, positions);
+        bool ok = alignCapture(pos[n], [&](const float m[3]) {
+            float t = angleDeg(m, up);
+            if (t < 60 || t > 120) return false;        // not lying down yet (or still standing up)
+            for (int i = 0; i < n; i++) if (angleDeg(m, pos[i]) < minSep) return false;
+            return true;
+        });
+        if (!ok) return;
+        Serial.printf("  position %d: [%+.4f %+.4f %+.4f] g\n", n + 1, pos[n][0], pos[n][1], pos[n][2]);
+        n++;
+    }
+
+    double c[3] = {0, 0, 0}, C[3][3] = {{0}};
+    for (int i = 0; i < n; i++) for (int k = 0; k < 3; k++) c[k] += pos[i][k] / n;
+    for (int i = 0; i < n; i++)
+        for (int r = 0; r < 3; r++)
+            for (int k = 0; k < 3; k++) C[r][k] += (pos[i][r] - c[r]) * (pos[i][k] - c[k]) / n;
+    double w[3], V[3][3];
+    eigSym3(C, w, V);
+    int lo = 0, mid = 0;
+    for (int i = 1; i < 3; i++) if (w[i] < w[lo]) lo = i;
+    for (int i = 0; i < 3; i++) if (i != lo && (mid == lo || w[i] < w[mid])) mid = i;
+    float nose[3] = {(float)V[0][lo], (float)V[1][lo], (float)V[2][lo]};
+    float m = mag3(nose);
+    for (int k = 0; k < 3; k++) nose[k] /= m;
+    if (nose[0] * up[0] + nose[1] * up[1] + nose[2] * up[2] < 0) for (int k = 0; k < 3; k++) nose[k] = -nose[k];
+
+    double cn = c[0] * nose[0] + c[1] * nose[1] + c[2] * nose[2], ss = 0;
+    for (int i = 0; i < n; i++) {
+        double d = pos[i][0] * nose[0] + pos[i][1] * nose[1] + pos[i][2] * nose[2] - cn;
+        double e = asin(fmax(-1.0, fmin(1.0, d / mag3(pos[i])))) * 57.29578;
+        ss += e * e;
+    }
+    AlignCal a;
+    alignDefaults(a);
+    a.positions = n;
+    memcpy(a.nose, nose, sizeof(nose));
+    a.rms_deg = sqrt(ss / n);
+    a.slope_deg = asin(fmax(-1.0, fmin(1.0, cn))) * 57.29578;
+    float p1n = pos[0][0] * nose[0] + pos[0][1] * nose[1] + pos[0][2] * nose[2];
+    float mk[3] = {pos[0][0] - p1n * nose[0], pos[0][1] - p1n * nose[1], pos[0][2] - p1n * nose[2]};
+    float mm = mag3(mk);
+    for (int k = 0; k < 3; k++) a.mark[k] = mk[k] / mm;
+    a.valid = 1;
+
+    float upErr = angleDeg(nose, up);
+    bool spread = w[mid] > 0.1;                 // readings must go round, not just rock back and forth
+    bool pass = spread && a.rms_deg < ALIGN_PASS_RMS && fabsf(a.slope_deg) < 10 && upErr < 30;
+    printAlign(a);
+    Serial.printf("  nose-up check: rocket stood %.1f deg off vertical in step 1\n", upErr);
+    if (!spread) Serial.println("  FAIL: positions don't go round the rocket, roll it further between captures.");
+    if (a.rms_deg >= ALIGN_PASS_RMS)
+        Serial.println("  FAIL: readings don't sit on one plane: the rocket shifted along the cradle or the cradle rocks.");
+    if (fabsf(a.slope_deg) >= 10) Serial.println("  FAIL: cradle slopes more than 10 deg along the rocket.");
+    if (upErr >= 30) Serial.println("  FAIL: step 1 doesn't agree with the fit (was the rocket nose up?).");
+    if (pass) {
+        alignCal = a;
+        alignHave = true;
+        Serial.println(alignSave(a) ? "Saved to NVS (key 'align'). The logger uses it from its next boot." : "!! NVS save FAILED");
+        screen("ALIGN", "PASS", "SAVED", "", "");
+    } else {
+        Serial.println("Nothing saved. Previous alignment kept.");
+        screen("ALIGN", "FAIL", "NOT SAVED", "SEE SERIAL", "");
+    }
+}
+
 static void cmdShow() {
     Serial.printf("\nCalibration (LSM6DSO32 at +-%u g, +-%u dps):\n", cal.lsm_acc_fs_g, cal.lsm_gyro_fs_dps);
     printAccelCal("LSM6DSO32", cal.lsm_acc);
@@ -888,6 +1087,7 @@ static void cmdShow() {
                       cal.adxl_scale[1], cal.adxl_scale[2], 100 * cal.adxl_scale_rms);
     else
         Serial.println("  ADXL375 scale match: not done (6-position scale only)");
+    printAlign(alignCal);
 
     auto jsonAccel = [](const char *key, const AccelCal &a) {
         Serial.printf("\"%s\":{\"valid\":%d,\"M\":[", key, a.valid);
@@ -900,8 +1100,11 @@ static void cmdShow() {
     jsonAccel("adxl", cal.adxl);
     Serial.printf(",\"gyro\":{\"valid\":%d,\"bias_dps\":[%.5f,%.5f,%.5f],\"temp_c\":%.2f}", cal.gyro_valid,
                   cal.gyro_bias_dps[0], cal.gyro_bias_dps[1], cal.gyro_bias_dps[2], cal.gyro_temp_c);
-    Serial.printf(",\"adxl_scale\":{\"valid\":%d,\"scale\":[%.5f,%.5f,%.5f],\"rms\":%.5f}}\n", cal.adxl_scale_valid,
+    Serial.printf(",\"adxl_scale\":{\"valid\":%d,\"scale\":[%.5f,%.5f,%.5f],\"rms\":%.5f}", cal.adxl_scale_valid,
                   cal.adxl_scale[0], cal.adxl_scale[1], cal.adxl_scale[2], cal.adxl_scale_rms);
+    Serial.printf(",\"align\":{\"valid\":%d,\"nose\":[%.5f,%.5f,%.5f],\"mark\":[%.4f,%.4f,%.4f],\"rms_deg\":%.3f,\"slope_deg\":%.3f}}\n",
+                  alignCal.valid, alignCal.nose[0], alignCal.nose[1], alignCal.nose[2], alignCal.mark[0], alignCal.mark[1],
+                  alignCal.mark[2], alignCal.rms_deg, alignCal.slope_deg);
 }
 
 static void cmdDump() {
@@ -929,7 +1132,7 @@ static void idleScreen() {
     snprintf(l1, sizeof(l1), "IMU%c HG%c BA%c", lsm.present() ? '+' : '-', adxl.present() ? '+' : '-', bmp.present() ? '+' : '-');
     snprintf(l2, sizeof(l2), "ACC %s %s%s", cal.lsm_acc.valid ? "OK" : "--", cal.adxl.valid ? "OK" : "--",
              cal.adxl_scale_valid ? "+S" : "");
-    snprintf(l3, sizeof(l3), "GYRO %s", cal.gyro_valid ? "OK" : "--");
+    snprintf(l3, sizeof(l3), "GYRO %s AL %s", cal.gyro_valid ? "OK" : "--", alignHave ? "OK" : "--");
     screen("CAL MODE", l1, l2, l3, "SERIAL:help");
 }
 
@@ -952,6 +1155,15 @@ static void handleLine(char *line) {
     else if (!strcmp(cmd, "live")) cmdLive();
     else if (!strcmp(cmd, "bus")) cmdBus(a1 ? atof(a1) : 5, a2 ? atoi(a2) : 833, a3 ? atoi(a3) : 800, a4 ? atoi(a4) : 100);
     else if (!strcmp(cmd, "fs")) cmdFs(a1 ? atoi(a1) : 0, a2 ? atoi(a2) : 0);
+    else if (!strcmp(cmd, "align")) {
+        if (a1 && !strcmp(a1, "show")) printAlign(alignCal);
+        else if (a1 && !strcmp(a1, "clear")) {
+            alignErase();
+            alignDefaults(alignCal);
+            alignHave = false;
+            Serial.println("Airframe alignment erased (logger falls back to nose = -Y).");
+        } else cmdAlign(a1 ? atoi(a1) : 4);
+    }
     else if (!strcmp(cmd, "show")) cmdShow();
     else if (!strcmp(cmd, "dump")) cmdDump();
     else if (!strcmp(cmd, "save")) saveCal();
@@ -983,6 +1195,8 @@ void setup() {
     tft.setTextWrap(false);
 
     bool haveCal = calLoad(cal);
+    alignHave = alignLoad(alignCal);
+    if (!alignHave) alignDefaults(alignCal);
     i2cBegin();
     Serial.println("\n=== Rocket logger calibration mode ===");
     Serial.println(haveCal ? "Loaded stored calibration." : "No stored calibration yet.");

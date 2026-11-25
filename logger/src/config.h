@@ -38,11 +38,22 @@
 #define I2C_HZ     400000
 
 // ---- Rates ----
-#define SENSOR_HZ          500   // IMU + high-g poll rate (LSM6DSO32 / ADXL375 ODR 833 / 800 Hz)
+#define SENSOR_HZ          500   // sensor task rate; each tick drains the IMU / ADXL375 FIFOs (833 / 800 Hz)
 #define BARO_DIVIDER       20    // BMP280 read every 20th sensor tick = 25 Hz (x16 OS + IIR16 gives ~26 Hz)
-#define LOG_FLIGHT_HZ      100   // flash log rate in flight (IMU averaged over 5 samples)
+#define LOG_FLIGHT_HZ      100   // flash log rate in flight (IMU averaged over ~8 samples)
 #define LOG_PAD_HZ         1     // flash log rate on the pad and after landing
 #define PRETRIGGER_MS      1000  // flight-rate history kept in RAM and written at liftoff
 #define LOG_TAIL_MS        10000 // keep the flight rate this long after touchdown
 #define SCREEN_INTERVAL_MS 250
 #define LINK_TIMEOUT_MS    3000  // logger shows LINK UP if a ground-station ACK arrived within this
+#define LATE_BOOT_TEMP_MS  180000// a BMP280 first heard within this of power-on still gives the pad air temperature
+
+// ---- Airframe ----
+// Nose direction in the IMU frame when no `align` result is stored (this board: -Y).
+#define NOSE_AXIS_DEFAULT  {0.0f, -1.0f, 0.0f}
+
+// ---- Screen / USER button ----
+#define USER_BTN           0     // GPIO0, USER_SW, LOW when pressed (10k pull-up)
+#define SCREEN_BOOT_MS     5000  // screen on this long after power-on, then off
+#define SCREEN_WAKE_MS     10000 // a short press shows it for this long
+#define BTN_LONG_MS        1000  // holding this long toggles "screen stays on"

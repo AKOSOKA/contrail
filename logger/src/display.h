@@ -4,3 +4,5 @@
 
 void displayBegin();
 void displayUpdate(uint32_t nowMs);
+void displayService(uint32_t nowMs);   // USER button + screen timeout, call often
+bool displayOn();

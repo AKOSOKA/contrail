@@ -21,6 +21,9 @@ Redo this part whenever you re-solder, re-mount or swap a sensor, do a full chip
       build), ADXL375 at 0x53, BMP280 at 0x76.
 - [ ] Every sensor breakout is **rigidly** fixed in its final mount. A board that can wobble on its
       headers makes the calibration meaningless.
+- [ ] If the sensor board has to come out or unplug to connect the battery, it goes back in the
+      **same position every time** (keyed sled or screws, not foam or tape). Otherwise the
+      airframe alignment (1.3) is wrong for that flight.
 - [ ] LoRa antennas fitted on both boards before powering the radios.
 - [ ] GNSS antenna: the Tracker ships wired to its onboard patch, which is what the current build
       flies. The GNSS U.FL socket is only connected after moving a 0 Ω resistor; with that moved,
@@ -38,24 +41,35 @@ Redo this part whenever you re-solder, re-mount or swap a sensor, do a full chip
 - [ ] Anything `MISSING`: fix wiring before going on (type `scan` to re-check, see
       [Troubleshooting](CALIBRATION.md#6-troubleshooting)).
 
-### 1.3 Calibrate ([full steps](CALIBRATION.md#3-step-by-step-full-calibration-session), about 10 minutes)
+### 1.3 Calibrate ([full steps](CALIBRATION.md#3-step-by-step-full-calibration-session), about 30 minutes with the warm-up)
 
-- [ ] Let the board warm up for about 5 minutes first.
-- [ ] `accel6`: six faces on a flat surface, ideally screwed or taped to a square block. Must end in
-      `PASS` and `Saved to NVS`.
+- [ ] Warm the board to its running temperature first: powered 15 to 20 minutes, with a box or
+      cloth over it.
+- [ ] `accel6`: six faces on a flat surface, with the board screwed into the printed calibration
+      cube (checked square, see [4.9](CALIBRATION.md#49-printed-jigs)). Must end in `PASS` and
+      `Saved to NVS`.
 - [ ] `adxlscale`: shake in straight lines along each axis until each count reaches 40. Must end in
       `PASS`. Redo it any time `accel6` is redone.
 - [ ] `gyro`: 30 s untouched. Must `PASS`.
 - [ ] `verify` in two or three orientations: `|a|` within 0.01 g (IMU) / 0.05 g (ADXL375) of 1 g,
       gyro within 0.3 °/s, `Verify PASS` each time.
+- [ ] **Airframe alignment** `align`, with the logger mounted in the assembled rocket: nose up
+      once, then four roll positions in the alignment cradle, reference mark (rail buttons) up
+      first. Must end in `Saved to NVS (key 'align')`. Note the "deg from -Y" figure: that's the
+      board's tilt in the bay. Redo after any av-bay rebuild.
+- [ ] **Gyro known-rate check** with `live` and a phone gyro app or a record turntable (33⅓ rpm =
+      200 °/s): each axis within 3%, correct sign ([Step 8](CALIBRATION.md#step-8-recommended-gyro-known-rate-check)).
 - [ ] `baro 120`: `PASS: flat and stable` (keep it out of drafts and sun).
+- [ ] Optional, once: baro **height check** on a hill of known height, bottom-top-bottom with
+      `baro 60` and a shaded thermometer, within 2% of the map ([4.5](CALIBRATION.md#45-barometer-bench-test-baro)).
 - [ ] `bus 10 833 800 100`: `PASS` with zero I2C errors.
 - [ ] `show`, and save the printout (ending in `JSON {...}`) with your flight notes.
 
 ### 1.4 Flash the flight firmware
 
-- [ ] Flash `logger/` to the Tracker. The boot output says the calibration was loaded and lists the
-      IMU it found at ±16 g. If it says no calibration or a range mismatch, redo 1.2 and 1.3.
+- [ ] Flash `logger/` to the Tracker. The boot output says the calibration was loaded, lists the
+      IMU it found at ±16 g, and prints `Airframe alignment stored: nose axis [...]`. If it says
+      no calibration, a range mismatch, or `No airframe alignment stored`, redo 1.2 and 1.3.
 - [ ] Type `i2c` on the USB console to confirm every address answers.
 
 ### 1.5 Pair the link
@@ -107,6 +121,25 @@ Redo this part whenever you re-solder, re-mount or swap a sensor, do a full chip
       `I2C B+ L+ A+`).
 - [ ] Calibration still good: if the logger was stored a long time, reflashed or knocked hard,
       flash `calibration/`, run `verify`, then reflash `logger/`.
+- [ ] **ADXL375 re-zero check.** Boot the flight firmware with the rocket assembled and still, let
+      it reach Ready, and open the portal. *ADXL pad zero* shows the offset it applied to the
+      ADXL375 to agree with the IMU on gravity (the firmware does this at every pad
+      calibration). Each axis should be under about 0.3 g (flight 1 needed about 0.2 g). Over
+      0.5 g on an axis, or `not done` (refused because over 1 g), means the ADXL375 or its
+      calibration has shifted: redo `accel6` and `adxlscale` before flying.
+- [ ] Portal also shows *Nose axis: measured (align)* and *Sensor reads: IMU FIFO, ADXL FIFO*.
+      `polled` still works but means the FIFO self-test failed at boot; note it.
+- [ ] **New logging check.** `dump` on USB (or download the CSV) and look at the boot you just
+      did:
+      - `T` rows list the full calibration in use (`cal ver=...`, `lsm_M0..2`, `lsm_b`,
+        `adxl_M0..2`, `adxl_b`, `gyro_bias`, `adxl_scale`, `nose ... measured`, `fifo imu=1 adxl=1`).
+      - The `B` row has a sensible `reset_reason` (1 = power-on) and `at_boot_imu/adxl/baro` = 1.
+        A 0 means that sensor wasn't answering at power-on; a `T` row `imu late` / `adxl late` /
+        `baro late` says when it appeared.
+      - The `C` row (pad calibration) has `adxl_zero_ok` = 1 and the same ADXL zero as the portal.
+      - Sensor rows have `n_imu` around 8 (IMU samples per 10 ms row, FIFO working), `hx_g..hz_g`
+        are the ADXL375 **mean** and read about 1 g in total at rest, `hg_peak_g` is its peak,
+        and `sat` is 0 at rest.
 - [ ] Flash log has room for the day (shown on the screen and the portal). Download anything you
       want to keep (`dump` on the USB console, or the CSV in the portal) and `erase` if needed.
       Nothing is erased automatically.
@@ -130,6 +163,9 @@ Redo this part whenever you re-solder, re-mount or swap a sensor, do a full chip
 
 ### On the pad
 
+- [ ] **Screen:** it shows for 5 s after power-on, then turns off to save heat and battery. Press
+      the Tracker's **USER** button once to show it for 10 s (press again to turn it off early).
+      **Hold it 1 s** to keep it on until the next press. Telemetry and logging are unaffected.
 - [ ] **Acclimatise the logger before first power-on.** Leave it unpowered in open, shaded air
       (bay open, out of the sun and off a warm car seat) for about 10 minutes. At power-on it
       takes one BMP280 temperature reading and uses it to correct baro height for air
@@ -139,8 +175,11 @@ Redo this part whenever you re-solder, re-mount or swap a sensor, do a full chip
 - [ ] Portal status shows *Pad air temp* close to the real air temperature and its source
       (`sensor at power-on` or `portal`). `default 15 C` means no usable reading: enter one.
 - [ ] Power the logger once the rocket is on the rail, then **leave it untouched for 10 s**: it
-      averages ground pressure, gyro bias and starting attitude in Calibration and moves to
-      Ready. If it was bumped, type `recal` on USB, or power-cycle.
+      averages ground pressure, gyro bias, the ADXL375 zero and starting attitude in Calibration
+      and moves to Ready. If it was bumped, type `recal` on USB, or power-cycle.
+- [ ] If the sensor board is plugged in after the battery, do it straight away: the pad air
+      temperature is taken from the first baro reading only within 3 minutes of power-on. Then
+      check *I2C B+ L+ A+* on the screen (press USER) or all three sensors OK in the portal.
 - [ ] State shows **Ready** on the logger screen and in the GUI.
 - [ ] GNSS: every power-up is a cold start, about 30 to 60 s outdoors with open sky. The screen
       counts satellites in view while it searches (`FIX N VIEW n`). Wait for `FIX Y SAT 6` or more
@@ -150,9 +189,11 @@ Redo this part whenever you re-solder, re-mount or swap a sensor, do a full chip
 - [ ] Battery voltage healthy on the logger screen and GUI.
 - [ ] WiFi portal: anything you need to change, do it now. WiFi turns off by itself at liftoff.
 - [ ] Portal *Pad air temp* reads close to the real air temperature (see the acclimatise step).
-- [ ] If the logger was bumped or moved after reaching Ready (re-seating the rocket on the rail,
-      arming the RRC3+), press **Recalibrate on pad** in the portal (or type `recal`) and leave it
-      still for 10 s.
+- [ ] **Last thing before leaving the pad:** once the rocket is on the rail for good and the RRC3+
+      is armed, press **Recalibrate on pad** in the portal (or type `recal`) and leave it still
+      for 10 s. On flight 1 the pad calibration was 22 minutes old and taken before the rocket
+      was assembled. After that it keeps following gyro bias and ADXL375 zero by itself while
+      it sits still in Ready. The portal *Tilt* should now be close to the rail angle.
 
 ### Launch
 
@@ -182,7 +223,9 @@ can't be changed in flight.
 **Status panel** (refreshes every second): flight state, LoRa link and how well the ground
 station hears the logger, GNSS fix with satellites used / in view and HDOP, Kalman and baro
 height, tilt, battery, pad air temperature (value in use, where it came from, and the power-on
-reading), IMU calibration in use, health of each sensor, and flash log usage.
+reading), IMU calibration in use, nose axis (measured by `align` or the -Y default), the ADXL375
+pad zero, whether the sensors are read through their FIFOs, health of each sensor, and flash log
+usage.
 
 **Settings** (press *Save*; applied immediately unless noted):
 
@@ -212,6 +255,12 @@ erased automatically.
 - **Reboot:** restarts the logger. Ground pressure and gyro bias are re-measured, and the pad
   temperature is read again from a board that is now warm: type the air temperature into the
   portal afterwards.
+
+### Logger screen and USER button
+
+The screen is on for 5 s after power-on, then off. **Short press** USER: on for 10 s, or off if it
+is already on. **Hold 1 s**: stays on until the next press (hold again, or a short press, turns
+it off).
 
 ### USB console (logger, 115200 baud)
 

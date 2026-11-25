@@ -72,6 +72,9 @@ public:
         return true;
     }
 
+    // Overwrite the velocity (used when apogee is detected without a usable attitude).
+    void setVelocity(float v) { x_[1] = v; P_[1][1] = 1.0f; P_[0][1] = P_[1][0] = 0; P_[1][2] = P_[2][1] = 0; }
+
     // Move the height reference (used when the ground pressure p0 is re-tracked on the pad).
     void shiftHeight(float dh) { x_[0] += dh; }
 

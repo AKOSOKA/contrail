@@ -26,13 +26,14 @@ BMP280 (0x76/0x77). Missing sensors are skipped.
 | `adxlscale` | Shake test that matches the ADXL375's scale to the LSM6DSO32 between 2 and 28 g. Run after `accel6` |
 | `gyro 30` | Gyro bias over 30 s with the board motionless (section 3.4 step 7) |
 | `verify` | Checks the stored calibration in the current pose: \|a\| = 1 g, gyro near 0 (checklist 8.1) |
+| `align [n]` | Airframe alignment with the logger in the assembled rocket: nose up, then n roll positions in a cradle. Stores the nose axis (NVS key `align`) |
 | `baro 120` | Ground pressure, noise, drift and spike check (checklist 8.2) |
 | `bus 10 833 800 100` | Reads LSM / ADXL / BMP at those rates and reports achieved rates, read times, late reads, errors and bus load (section 3.3) |
 | `live` | Streams raw and calibrated values as CSV at 10 Hz |
 | `show` / `dump` | Print the stored calibration (plus JSON) / the last `accel6` face averages as CSV |
 | `save` / `clear` | Write the current calibration to NVS / erase it |
 
-Order for a full session: `scan`, `accel6`, `adxlscale`, `gyro`, `verify`, then optionally `baro` and `bus`.
+Order for a full session: `scan`, `accel6`, `adxlscale`, `gyro`, `verify`, `align` (in the rocket), then the gyro known-rate check with `live`, and optionally `baro` and `bus`. See docs/CALIBRATION.md.
 
 `tools/imu_cal_fit.py` repeats the 6-position fit offline with numpy from the `dump` output.
 

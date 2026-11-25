@@ -31,13 +31,39 @@ void Sensors::markOk(SensorHealth &h) {
     h.reads++;
 }
 
+// A sensor that was mid-transfer when the ESP32 reset (not power-cycled) can hold SDA low
+// and lock the bus. Clocking SCL up to 9 times lets it finish its byte and release SDA.
+void Sensors::busClear() {
+    pinMode(I2C_SDA, INPUT_PULLUP);
+    pinMode(I2C_SCL, INPUT_PULLUP);
+    delayMicroseconds(10);
+    if (digitalRead(I2C_SDA)) return;
+    Serial.println("I2C: SDA held low, clocking the bus free");
+    pinMode(I2C_SCL, OUTPUT_OPEN_DRAIN);
+    for (int i = 0; i < 9 && !digitalRead(I2C_SDA); i++) {
+        digitalWrite(I2C_SCL, LOW);
+        delayMicroseconds(5);
+        digitalWrite(I2C_SCL, HIGH);
+        delayMicroseconds(5);
+    }
+    pinMode(I2C_SDA, OUTPUT_OPEN_DRAIN);   // STOP: SDA low -> high while SCL high
+    digitalWrite(I2C_SDA, LOW);
+    delayMicroseconds(5);
+    digitalWrite(I2C_SDA, HIGH);
+    delayMicroseconds(5);
+    pinMode(I2C_SDA, INPUT_PULLUP);
+    pinMode(I2C_SCL, INPUT_PULLUP);
+}
+
 void Sensors::begin() {
+    busClear();
     Wire.begin(I2C_SDA, I2C_SCL, I2C_HZ);
     Wire.setTimeOut(5);
     scanBus(Serial);
     initImu();
     initHighG();
     initBaro();
+    presentAtBoot = (imu.present ? 1 : 0) | (highg.present ? 2 : 0) | (baro.present ? 4 : 0);
 }
 
 void Sensors::reprobe() {
@@ -54,6 +80,7 @@ void Sensors::reprobe() {
 #define LSM_CTRL3_C   0x12
 #define LSM_OUT_TEMP  0x20
 static const float LSM_GYRO_DPS_PER_LSB = 0.070f;    // 2000 dps on every family member
+static const int   LSM_CLIP_COUNTS = 32700;          // at or beyond this the axis is at full scale
 
 // The LSM6 family shares the register map we use (CTRL1/2/3, OUT_TEMP..OUTZ_XL), and
 // CTRL1_XL = 0x74 means 833 Hz with FS code 01 everywhere. What code 01 means differs:
@@ -100,7 +127,11 @@ bool Sensors::initImu() {
         imuTempLsbPerC_ = chip->tempLsbPerC;
         imu.addr = a;
         imu.present = true;
+        imuWho_ = id;
         Serial.printf("%s found at 0x%02X (+-%u g, 2000 dps)\n", chip->name, a, chip->accFsG);
+        imuFifo = imuFifoStart();
+        Serial.printf("%s: %s\n", chip->name, imuFifo ? "reading every sample from the FIFO (833 Hz)"
+                                                       : "FIFO not used, polling the output registers");
         return true;
     }
     return false;
@@ -119,8 +150,113 @@ bool Sensors::readImu(ImuRaw &out) {
     out.ax = v[4] * imuGPerLsb_;
     out.ay = v[5] * imuGPerLsb_;
     out.az = v[6] * imuGPerLsb_;
+    out.gyroClip = abs(v[1]) >= LSM_CLIP_COUNTS || abs(v[2]) >= LSM_CLIP_COUNTS || abs(v[3]) >= LSM_CLIP_COUNTS;
+    out.accClip = abs(v[4]) >= LSM_CLIP_COUNTS || abs(v[5]) >= LSM_CLIP_COUNTS || abs(v[6]) >= LSM_CLIP_COUNTS;
+    imuTempC_ = out.tempC;
     markOk(imu);
     return true;
+}
+
+// ---- LSM6DS3 / LSM6DS3TR-C FIFO (register map shared by WHO_AM_I 0x69 and 0x6A) ----
+// Gyro and accel both at 833 Hz with no decimation: the FIFO holds repeating 6-word
+// patterns, gyro X Y Z then accel X Y Z. Other family members (DSO32, DSR) have a
+// different, tagged FIFO and are polled.
+#define LSM_FIFO_CTRL1   0x06
+#define LSM_FIFO_CTRL2   0x07
+#define LSM_FIFO_CTRL3   0x08
+#define LSM_FIFO_CTRL4   0x09
+#define LSM_FIFO_CTRL5   0x0A
+#define LSM_FIFO_STATUS1 0x3A
+#define LSM_FIFO_DATA    0x3E
+#define LSM_OUTX_L_XL    0x28
+static const uint8_t LSM_FIFO_CONT_833 = (0x7 << 3) | 0x6;   // ODR_FIFO 833 Hz, continuous mode
+static const int LSM_FIFO_BATCH = 8;                          // samples per I2C read (96 bytes)
+
+void Sensors::imuFifoReset() {
+    writeReg(imu.addr, LSM_FIFO_CTRL5, 0x00);   // bypass: empties the FIFO
+    writeReg(imu.addr, LSM_FIFO_CTRL5, LSM_FIFO_CONT_833);
+    imuFifoResets++;
+}
+
+bool Sensors::imuFifoStart() {
+    if (imuWho_ != 0x69 && imuWho_ != 0x6A) return false;
+    uint8_t a = imu.addr;
+    bool ok = writeReg(a, LSM_FIFO_CTRL5, 0x00) && writeReg(a, LSM_FIFO_CTRL1, 0x00) && writeReg(a, LSM_FIFO_CTRL2, 0x00) &&
+              writeReg(a, LSM_FIFO_CTRL3, (1 << 3) | 1)   // gyro and accel in the FIFO, no decimation
+              && writeReg(a, LSM_FIFO_CTRL4, 0x00) && writeReg(a, LSM_FIFO_CTRL5, LSM_FIFO_CONT_833);
+    if (!ok) return false;
+    // Self-test: FIFO samples must agree with the output registers. A wrong word order or a
+    // burst read that does not wrap on this chip shows up as garbage here, and we poll instead.
+    delay(30);
+    imuFifo = true;
+    ImuRaw f[LSM_FIFO_BATCH];
+    int n = readImuBatch(f, LSM_FIFO_BATCH);
+    ImuRaw d;
+    bool direct = readImu(d);
+    imuFifo = false;
+    if (n < 4 || !direct) {
+        writeReg(a, LSM_FIFO_CTRL5, 0x00);
+        return false;
+    }
+    float ma[3] = {0, 0, 0}, mg[3] = {0, 0, 0};
+    for (int i = 0; i < n; i++) {
+        ma[0] += f[i].ax / n; ma[1] += f[i].ay / n; ma[2] += f[i].az / n;
+        mg[0] += f[i].gx / n; mg[1] += f[i].gy / n; mg[2] += f[i].gz / n;
+    }
+    float da = fabsf(ma[0] - d.ax) + fabsf(ma[1] - d.ay) + fabsf(ma[2] - d.az);
+    float dg = fabsf(mg[0] - d.gx) + fabsf(mg[1] - d.gy) + fabsf(mg[2] - d.gz);
+    float mag = sqrtf(ma[0] * ma[0] + ma[1] * ma[1] + ma[2] * ma[2]);
+    if (da > 0.3f || dg > 60.0f || mag < 0.5f || mag > 2.0f) {
+        Serial.printf("IMU FIFO self-test failed (accel diff %.3f g, gyro diff %.1f dps, |a| %.2f g)\n", da, dg, mag);
+        writeReg(a, LSM_FIFO_CTRL5, 0x00);
+        return false;
+    }
+    imuFifoReset();
+    imuFifoResets = 0;
+    return true;
+}
+
+int Sensors::readImuBatch(ImuRaw *out, int max) {
+    if (!imu.present || max <= 0) return 0;
+    if (!imuFifo) return readImu(out[0]) ? 1 : 0;
+    uint8_t st[4];
+    if (!readRegs(imu.addr, LSM_FIFO_STATUS1, st, 4)) { imu.errors++; return 0; }
+    uint16_t words = st[0] | ((st[1] & 0x0F) << 8);
+    uint16_t pattern = st[2] | ((st[3] & 0x03) << 8);
+    if ((st[1] & 0x40) || pattern != 0) {   // overrun, or not at the start of a gyro+accel set
+        imuFifoReset();
+        return 0;
+    }
+    // die temperature is not in the FIFO: read it about once a second
+    uint32_t now = millis();
+    if (now - imuTempMs_ > 1000) {
+        uint8_t t[2];
+        if (readRegs(imu.addr, LSM_OUT_TEMP, t, 2)) imuTempC_ = 25.0f + (int16_t)(t[0] | (t[1] << 8)) / imuTempLsbPerC_;
+        imuTempMs_ = now;
+    }
+    int avail = words / 6, n = 0;
+    while (n < max && n < avail) {
+        int chunk = min(min(max - n, avail - n), LSM_FIFO_BATCH);
+        uint8_t b[LSM_FIFO_BATCH * 12];
+        if (!readRegs(imu.addr, LSM_FIFO_DATA, b, chunk * 12)) { imu.errors++; break; }
+        for (int k = 0; k < chunk; k++) {
+            int16_t v[6];
+            for (int i = 0; i < 6; i++) v[i] = (int16_t)(b[k * 12 + 2 * i] | (b[k * 12 + 2 * i + 1] << 8));
+            ImuRaw &o = out[n + k];
+            o.gx = v[0] * LSM_GYRO_DPS_PER_LSB;
+            o.gy = v[1] * LSM_GYRO_DPS_PER_LSB;
+            o.gz = v[2] * LSM_GYRO_DPS_PER_LSB;
+            o.ax = v[3] * imuGPerLsb_;
+            o.ay = v[4] * imuGPerLsb_;
+            o.az = v[5] * imuGPerLsb_;
+            o.gyroClip = abs(v[0]) >= LSM_CLIP_COUNTS || abs(v[1]) >= LSM_CLIP_COUNTS || abs(v[2]) >= LSM_CLIP_COUNTS;
+            o.accClip = abs(v[3]) >= LSM_CLIP_COUNTS || abs(v[4]) >= LSM_CLIP_COUNTS || abs(v[5]) >= LSM_CLIP_COUNTS;
+            o.tempC = imuTempC_;
+        }
+        n += chunk;
+    }
+    if (n) markOk(imu);
+    return n;
 }
 
 void Sensors::scanBus(Print &out) {
@@ -145,6 +281,7 @@ void Sensors::scanBus(Print &out) {
 #define ADXL_DATA_FORMAT 0x31
 #define ADXL_DATAX0      0x32
 static const float ADXL_G_PER_LSB = 0.049f;
+static const int   ADXL_CLIP_COUNTS = 4090;     // 13-bit output, +-4096 counts = +-200 g
 
 bool Sensors::initHighG() {
     const uint8_t addrs[] = {0x53, 0x1D};
@@ -159,6 +296,9 @@ bool Sensors::initHighG() {
         highg.present = true;
         highg.addr = a;
         Serial.printf("ADXL375 found at 0x%02X\n", a);
+        highgFifo = highgFifoStart();
+        Serial.printf("ADXL375: %s\n", highgFifo ? "reading every sample from the FIFO (800 Hz)"
+                                                 : "FIFO not used, polling the output registers");
         return true;
     }
     return false;
@@ -168,11 +308,45 @@ bool Sensors::readHighG(HighGRaw &out) {
     if (!highg.present) return false;
     uint8_t b[6];
     if (!readRegs(highg.addr, ADXL_DATAX0, b, sizeof(b))) { highg.errors++; return false; }
-    out.ax = (int16_t)(b[0] | (b[1] << 8)) * ADXL_G_PER_LSB;
-    out.ay = (int16_t)(b[2] | (b[3] << 8)) * ADXL_G_PER_LSB;
-    out.az = (int16_t)(b[4] | (b[5] << 8)) * ADXL_G_PER_LSB;
+    int16_t x = (int16_t)(b[0] | (b[1] << 8)), y = (int16_t)(b[2] | (b[3] << 8)), z = (int16_t)(b[4] | (b[5] << 8));
+    out.ax = x * ADXL_G_PER_LSB;
+    out.ay = y * ADXL_G_PER_LSB;
+    out.az = z * ADXL_G_PER_LSB;
+    out.clip = abs(x) >= ADXL_CLIP_COUNTS || abs(y) >= ADXL_CLIP_COUNTS || abs(z) >= ADXL_CLIP_COUNTS;
     markOk(highg);
     return true;
+}
+
+// ADXL375 FIFO in stream mode: holds the last 32 samples. Each 6-byte read of DATAX0..DATAZ1
+// pops one; the entry count is in FIFO_STATUS.
+#define ADXL_FIFO_CTL    0x38
+#define ADXL_FIFO_STATUS 0x39
+
+bool Sensors::highgFifoStart() {
+    if (!writeReg(highg.addr, ADXL_FIFO_CTL, 0x80 | 16)) return false;   // stream mode
+    delay(15);
+    uint8_t st = 0;
+    if (!readReg(highg.addr, ADXL_FIFO_STATUS, st)) return false;
+    if ((st & 0x3F) == 0) {   // nothing queued after 15 ms at 800 Hz: FIFO not working
+        writeReg(highg.addr, ADXL_FIFO_CTL, 0x00);
+        return false;
+    }
+    return true;
+}
+
+int Sensors::readHighGBatch(HighGRaw *out, int max) {
+    if (!highg.present || max <= 0) return 0;
+    if (!highgFifo) return readHighG(out[0]) ? 1 : 0;
+    uint8_t st = 0;
+    if (!readReg(highg.addr, ADXL_FIFO_STATUS, st)) { highg.errors++; return 0; }
+    int avail = st & 0x3F;
+    if (avail >= 32) highgFifoResets++;   // full: samples were lost before this read
+    int n = 0;
+    while (n < max && n < avail) {
+        if (!readHighG(out[n])) break;
+        n++;
+    }
+    return n;
 }
 
 // ---------------------------------------------------------------- BMP280

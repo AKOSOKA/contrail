@@ -25,7 +25,60 @@ static TftPanel tft(&tftSPI, TFT_CS, TFT_DC, TFT_RST);
 #define TFT_COLS      13
 #define TFT_ROW_H     (8 * TFT_TEXT_SIZE)
 
+// Screen power: on for SCREEN_BOOT_MS after boot, then off (less self-heating in the bay, less battery).
+// USER button: short press = on for SCREEN_WAKE_MS (or off if it is on), hold >= BTN_LONG_MS = stay on
+// until the next press.
+static bool screenOn = true;
+static bool screenStay = false;
+static uint32_t screenOffAt = SCREEN_BOOT_MS;
+
+static void setScreen(bool on) {
+    if (on == screenOn) return;
+    screenOn = on;
+    if (on) {
+        tft.enableSleep(false);
+        delay(5);   // ST7735 needs ~5 ms after SLPOUT before drawing
+        tft.fillScreen(TFT_BG);
+        digitalWrite(TFT_LED_K, HIGH);
+    } else {
+        digitalWrite(TFT_LED_K, LOW);
+        tft.enableSleep(true);
+    }
+}
+
+bool displayOn() { return screenOn; }
+
+void displayService(uint32_t nowMs) {
+    static bool down = false, longDone = false;
+    static uint32_t downAt = 0, lastEdge = 0;
+    bool pressed = digitalRead(USER_BTN) == LOW;
+    if (pressed != down && nowMs - lastEdge >= 30) {   // 30 ms debounce
+        lastEdge = nowMs;
+        down = pressed;
+        if (down) {
+            downAt = nowMs;
+            longDone = false;
+        } else if (!longDone) {                         // short press released
+            if (screenOn) {
+                screenStay = false;
+                setScreen(false);
+            } else {
+                screenStay = false;
+                screenOffAt = nowMs + SCREEN_WAKE_MS;
+                setScreen(true);
+            }
+        }
+    }
+    if (down && !longDone && nowMs - downAt >= BTN_LONG_MS) {
+        longDone = true;
+        screenStay = !(screenOn && screenStay);
+        setScreen(screenStay);
+    }
+    if (screenOn && !screenStay && (int32_t)(nowMs - screenOffAt) >= 0) setScreen(false);
+}
+
 void displayBegin() {
+    pinMode(USER_BTN, INPUT_PULLUP);   // board has a 10k pull-up too
     pinMode(TFT_LED_K, OUTPUT);
     digitalWrite(TFT_LED_K, HIGH);
     tftSPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
@@ -53,6 +106,7 @@ static void line(int row, const char *fmt, ...) {
 }
 
 void displayUpdate(uint32_t nowMs) {
+    if (!screenOn) return;
     AppState a = appCopy();
     const EstimatorSnapshot &s = a.snap;
     auto ok = [&](const SensorHealth &h) { return sensorFresh(h, nowMs); };

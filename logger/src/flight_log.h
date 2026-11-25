@@ -17,6 +17,7 @@ enum LogRecType : uint8_t {
     REC_GNSS   = 0x12,   // GNSS fix + quality
     REC_EVENT  = 0x13,   // FSM / pyro event
     REC_CAL    = 0x14,   // calibration result (p0, gyro bias)
+    REC_TEXT   = 0x15,   // one line of text: stored calibration, alignment, late sensors
 };
 
 struct __attribute__((packed)) LogHeader {
@@ -30,7 +31,8 @@ struct __attribute__((packed)) SensorRec {
     LogHeader hdr;
     int16_t  acc_mg[3];      // LSM6DSO32 raw (pre-rejection) average, mg
     int16_t  gyro_ddps[3];   // LSM6DSO32 raw average, 0.1 dps
-    int16_t  highg_cg[3];    // ADXL375 sample with the largest |a| in the interval, 0.01 g
+    int16_t  highg_cg[3];    // ADXL375 mean over the interval, bench calibration applied, 0.01 g
+                             //   (records with n_imu == 0 predate this: there it is the peak sample)
     float    pressure_pa;    // BMP280 latest raw pressure
     int16_t  temp_cc;        // BMP280 temperature, 0.01 C
     float    baro_h;         // median-filtered baro height AGL (m)
@@ -41,8 +43,11 @@ struct __attribute__((packed)) SensorRec {
     int16_t  q[4];           // attitude quaternion * 32767
     int16_t  tilt_cdeg;      // tilt from vertical, 0.01 deg
     uint8_t  clips;          // IMU samples clipped by the 3-sigma filter in this interval
-    uint8_t  flags;          // bit0 baro rejected, bit1 imu ok, bit2 highg ok, bit3 baro ok
-    uint8_t  reserved[4];
+    uint8_t  flags;          // bit0 baro rejected, bit1 imu ok, bit2 highg ok, bit3 baro ok,
+                             // bit4 ADXL375 used by the estimator, bit5 attitude lost
+    uint16_t highg_peak_dg;  // largest ADXL375 |a| in the interval, 0.1 g
+    uint8_t  n_imu;          // IMU samples averaged into this record (0 = older record format)
+    uint8_t  sat;            // bit0 IMU accel at full scale, bit1 gyro at full scale, bit2 ADXL375 at full scale
 };
 
 struct __attribute__((packed)) GnssRec {
@@ -78,7 +83,9 @@ struct __attribute__((packed)) BootRec {
     float    boot_temp_c;           // BMP280 at power-on (NAN = no reading)
     float    pad_temp_c;            // air temperature used for the baro height scale
     uint8_t  pad_temp_src;          // PadTempSource
-    uint8_t  reserved[13];
+    uint8_t  reset_reason;          // esp_reset_reason() (1 power-on, 3 software, 4 panic, 9 brownout...)
+    uint8_t  present_at_boot;       // bit0 IMU, bit1 ADXL375, bit2 BMP280 answered at power-on
+    uint8_t  reserved[11];
 };
 
 struct __attribute__((packed)) CalRec {
@@ -88,7 +95,14 @@ struct __attribute__((packed)) CalRec {
     float    q[4];
     float    pad_temp_c;            // air temperature used for the baro height scale
     float    baro_scale;            // (pad_temp_c + 273.15) / 288.15
-    uint8_t  reserved[16];
+    float    highg_zero[3];         // g added to the ADXL375 by the pad re-zero
+    uint8_t  highg_zero_ok;         // 0: refused (offset over 1 g) or no ADXL375
+    uint8_t  reserved[3];
+};
+
+struct __attribute__((packed)) TextRec {
+    LogHeader hdr;
+    char     text[56];              // NUL-padded
 };
 
 static_assert(sizeof(SensorRec) == LOG_REC_SIZE, "SensorRec size");
@@ -96,6 +110,7 @@ static_assert(sizeof(GnssRec) == LOG_REC_SIZE, "GnssRec size");
 static_assert(sizeof(EventRec) == LOG_REC_SIZE, "EventRec size");
 static_assert(sizeof(BootRec) == LOG_REC_SIZE, "BootRec size");
 static_assert(sizeof(CalRec) == LOG_REC_SIZE, "CalRec size");
+static_assert(sizeof(TextRec) == LOG_REC_SIZE, "TextRec size");
 
 class FlightLog {
 public:

@@ -3,9 +3,15 @@
 
 static const float DEG2RAD = 0.01745329252f;
 
-// Stillness thresholds over the 0.5 s window
-static const float STILL_ACC_STD_G = 0.03f;
-static const float STILL_GYRO_STD_DPS = 1.5f;
+// Stillness thresholds over the ~0.3-0.5 s window. Loose enough for a rocket rocking on the
+// rail in wind (flight 1: 1.7 dps roll wobble, 0.03 g); the averages over 10 s still settle.
+static const float STILL_ACC_STD_G = 0.05f;
+static const float STILL_GYRO_STD_DPS = 3.0f;
+// Pad tracking: gravity direction may turn at most this much per second (slow-rotation guard)
+static const float TRACK_MAX_TURN_DEG_S = 0.3f;
+
+static float dot3(const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+static float norm3(const float a[3]) { return sqrtf(dot3(a, a)); }
 
 void FlightEstimator::begin(const FlightConfig &cfg, EventFn fn, void *ctx) {
     cfg_ = cfg;
@@ -33,6 +39,12 @@ bool FlightEstimator::setPadTempC(float c) {
     return true;
 }
 
+void FlightEstimator::setNoseAxis(const float n[3]) {
+    float m = norm3(n);
+    if (!(m > 0.5f && m < 1.5f)) return;   // not a plausible unit vector: keep the current one
+    for (int i = 0; i < 3; i++) nose_[i] = n[i] / m;
+}
+
 void FlightEstimator::emit(uint32_t t_ms, uint8_t code, uint8_t a, uint8_t b) {
     if (!fn_) return;
     FlightEvent e;
@@ -57,9 +69,9 @@ void FlightEstimator::setState(uint8_t st, uint32_t t_ms) {
 void FlightEstimator::resetCalibration(uint32_t t_ms) {
     (void)t_ms;
     calStart_ = 0;
-    calN_ = calPN_ = 0;
+    calN_ = calPN_ = calHgN_ = 0;
     calP_ = 0;
-    for (int i = 0; i < 3; i++) calGyro_[i] = calAcc_[i] = 0;
+    for (int i = 0; i < 3; i++) calGyro_[i] = calAcc_[i] = calHg_[i] = 0;
     s_.cal_progress = 0;
 }
 
@@ -67,6 +79,24 @@ void FlightEstimator::finishCalibration(uint32_t t_ms) {
     for (int i = 0; i < 3; i++) s_.gyro_bias[i] = (float)(calGyro_[i] / calN_);
     att_.initFromAccel((float)(calAcc_[0] / calN_), (float)(calAcc_[1] / calN_), (float)(calAcc_[2] / calN_));
     s_.p0 = calPN_ ? (float)(calP_ / calPN_) : 0.0f;
+    // ADXL375 re-zero: on the pad both chips feel the same gravity, and the IMU's offsets are
+    // far smaller and steadier, so the difference is the ADXL375's offset drift since the bench.
+    s_.highg_zero_ok = false;
+    for (int i = 0; i < 3; i++) s_.highg_zero[i] = 0;
+    if (calHgN_ > 100) {
+        float z[3];
+        bool ok = true;
+        for (int i = 0; i < 3; i++) {
+            z[i] = (float)(calAcc_[i] / calN_ - calHg_[i] / calHgN_);
+            if (fabsf(z[i]) > highgZeroMaxG) ok = false;
+        }
+        if (ok) {
+            for (int i = 0; i < 3; i++) s_.highg_zero[i] = z[i];
+            s_.highg_zero_ok = true;
+        }
+    }
+    dirRefMs_ = 0;
+    dirSteady_ = false;
     kf_.init(0);
     s_.h = s_.v = s_.bias = 0;
     s_.baro_h = 0;
@@ -81,6 +111,7 @@ bool FlightEstimator::recalibrate(uint32_t t_ms) {
     s_.liftoff_ms = 0;
     s_.max_h = s_.max_v = 0;
     s_.pyro_fired = 0;
+    s_.att_lost = s_.roll_clip = s_.fused = false;
     s_.h = s_.v = s_.bias = 0;
     liftoffCand_ = burnoutCand_ = apogeeCand_ = 0;
     apogee_ms_ = stillSince_ = slowSince_ = 0;
@@ -90,20 +121,43 @@ bool FlightEstimator::recalibrate(uint32_t t_ms) {
 }
 
 void FlightEstimator::updateImu(uint32_t t_ms, float dt, const float accG[3], const float gyroDps[3]) {
+    ImuInput in;
+    for (int i = 0; i < 3; i++) { in.acc[i] = accG[i]; in.gyro[i] = gyroDps[i]; in.highg[i] = 0; }
+    in.accClip = in.gyroClip = in.highgValid = in.highgClip = false;
+    updateImu(t_ms, dt, in);
+}
+
+void FlightEstimator::updateImu(uint32_t t_ms, float dt, const ImuInput &in) {
     if (dt <= 0 || dt > 0.1f) dt = 0.002f;
     s_.t_ms = t_ms;
+
+    // 0. specific force: the IMU, or the ADXL375 (re-zeroed on the pad) above the IMU's range.
+    //    A clipped IMU vector is wrong on every axis, not just the clipped one, because the
+    //    calibration's cross-axis terms multiply the clipped value.
+    float hg[3];
+    for (int i = 0; i < 3; i++) hg[i] = in.highg[i] + s_.highg_zero[i];
+    bool hgUsable = in.highgValid && !in.highgClip;
+    float accIn[3];
+    float lsmN = norm3(in.acc);
+    float w = 0;                                   // weight of the ADXL375
+    if (hgUsable) {
+        if (in.accClip || lsmN >= fuseHiG) w = 1;
+        else if (lsmN > fuseLoG) w = (lsmN - fuseLoG) / (fuseHiG - fuseLoG);
+    }
+    for (int i = 0; i < 3; i++) accIn[i] = (1 - w) * in.acc[i] + w * hg[i];
+    s_.fused = w > 0;
 
     // 1. +-3 sigma spike clipping (raw values are logged separately by the caller)
     bool anyClip = false;
     for (int i = 0; i < 3; i++) {
         bool ca, cg;
-        cleanAcc_[i] = clipA_[i].apply(accG[i], &ca);
-        cleanGyro_[i] = clipG_[i].apply(gyroDps[i], &cg) - s_.gyro_bias[i];
+        cleanAcc_[i] = clipA_[i].apply(accIn[i], &ca);
+        cleanGyro_[i] = clipG_[i].apply(in.gyro[i], &cg) - s_.gyro_bias[i];
         if (ca) s_.imu_clips++;
         if (cg) s_.imu_clips++;
         anyClip |= ca || cg;
     }
-    float accNorm = sqrtf(cleanAcc_[0] * cleanAcc_[0] + cleanAcc_[1] * cleanAcc_[1] + cleanAcc_[2] * cleanAcc_[2]);
+    float accNorm = norm3(cleanAcc_);
     lastAccNorm_ = accNorm;
 
     // 2. stillness detector on the spread of the signals (so the gyro bias does not
@@ -139,6 +193,10 @@ void FlightEstimator::updateImu(uint32_t t_ms, float dt, const float accG[3], co
                 calAcc_[i] += cleanAcc_[i];
             }
             calN_++;
+            if (hgUsable) {
+                for (int i = 0; i < 3; i++) calHg_[i] += in.highg[i];
+                calHgN_++;
+            }
             s_.cal_progress = (float)(t_ms - calStart_) / calStillMs;
             if (s_.cal_progress > 1) s_.cal_progress = 1;
             if (t_ms - calStart_ >= calStillMs && calN_ > 100) finishCalibration(t_ms);
@@ -149,19 +207,99 @@ void FlightEstimator::updateImu(uint32_t t_ms, float dt, const float accG[3], co
     }
     if (s_.state == STATE_TOUCHDOWN) return;   // estimate frozen after landing
 
-    // 3. attitude: accelerometer correction only while sitting on the pad
     bool ground = s_.state == STATE_READY;
+
+    // 2b. on the pad, keep following gyro bias and ADXL375 offset drift (the board warms up
+    //     after power-on: flight 1 went 12 -> 24 C between calibration and liftoff). Only
+    //     while still and while the gravity direction is not turning, so a slow steady
+    //     rotation is never mistaken for bias.
+    if (ground) {
+        float m = accNorm > 1e-3f ? accNorm : 1;
+        float a1 = dt / 0.5f;
+        for (int i = 0; i < 3; i++) dirFast_[i] += (cleanAcc_[i] / m - dirFast_[i]) * (a1 > 1 ? 1 : a1);
+        if (!s_.still) {
+            dirRefMs_ = 0;
+            dirSteady_ = false;
+        } else if (!dirRefMs_) {
+            dirRefMs_ = t_ms;
+            for (int i = 0; i < 3; i++) dirRef_[i] = dirFast_[i];
+        } else if (t_ms - dirRefMs_ >= 1000) {
+            float c = dot3(dirFast_, dirRef_) / (norm3(dirFast_) * norm3(dirRef_) + 1e-9f);
+            if (c > 1) c = 1;
+            float turn = acosf(c) * 57.2957795f / ((t_ms - dirRefMs_) / 1000.0f);
+            dirSteady_ = turn < TRACK_MAX_TURN_DEG_S;
+            dirRefMs_ = t_ms;
+            for (int i = 0; i < 3; i++) dirRef_[i] = dirFast_[i];
+        }
+        if (s_.still && dirSteady_ && !anyClip) {
+            float kg = dt / gyroTrackTauS, kh = dt / highgTrackTauS;
+            for (int i = 0; i < 3; i++) s_.gyro_bias[i] += cleanGyro_[i] * kg;   // cleanGyro is the residual
+            if (hgUsable && !in.accClip && s_.highg_zero_ok) {
+                for (int i = 0; i < 3; i++) {
+                    float z = s_.highg_zero[i] + (in.acc[i] - hg[i]) * kh;
+                    if (fabsf(z) <= highgZeroMaxG) s_.highg_zero[i] = z;
+                }
+            }
+        }
+    }
+
+    // 3. attitude: accelerometer correction only while sitting on the pad
     float beta = (ground && fabsf(accNorm - 1.0f) < 0.1f) ? 0.05f : 0.0f;
     att_.update(cleanGyro_[0] * DEG2RAD, cleanGyro_[1] * DEG2RAD, cleanGyro_[2] * DEG2RAD,
                 cleanAcc_[0], cleanAcc_[1], cleanAcc_[2], beta, dt);
-    float accVert = (att_.earthZ(cleanAcc_[0], cleanAcc_[1], cleanAcc_[2]) - 1.0f) * GRAVITY;
+    float noseUp = att_.earthZ(nose_[0], nose_[1], nose_[2]);
+    s_.tilt_deg = acosf(noseUp > 1 ? 1 : (noseUp < -1 ? -1 : noseUp)) * 57.2957795f;
+
+    // 3b. attitude lost? A clipped or very fast pitch/yaw rate (the roll axis alone is tolerated:
+    //     roll does not move the nose), or the nose far from vertical, means the integrated
+    //     attitude is garbage for the rest of the flight.
+    if (inFlight() && !s_.att_lost) {
+        float wr = dot3(cleanGyro_, nose_);
+        float wp[3] = {cleanGyro_[0] - wr * nose_[0], cleanGyro_[1] - wr * nose_[1], cleanGyro_[2] - wr * nose_[2]};
+        uint8_t why = 0;
+        if (in.gyroClip && norm3(wp) > 0.8f * lostRatePerpDps) why = 1;
+        else if (norm3(wp) > lostRatePerpDps) why = 1;
+        else if (s_.tilt_deg > lostTiltDeg) why = 2;
+        if (in.gyroClip && !why) s_.roll_clip = true;
+        if (why) {
+            s_.att_lost = true;
+            lostMs_ = t_ms;
+            lowDragSince_ = 0;
+            fLp_ = accNorm;
+            float c = cosf(s_.tilt_deg * DEG2RAD);
+            lostTiltCos_ = c > 0.2f ? c : 0.2f;
+            emit(t_ms, EVT_IMU_LOST, why);
+        }
+    }
+
+    if (s_.att_lost) {
+        float k = dt / 0.25f;
+        fLp_ += (accNorm - fLp_) * (k > 1 ? 1 : k);
+    }
+
+    float accVert;
+    if (!s_.att_lost) {
+        accVert = (att_.earthZ(cleanAcc_[0], cleanAcc_[1], cleanAcc_[2]) - 1.0f) * GRAVITY;
+    } else if (s_.state == STATE_BOOST) {
+        // attitude-free boost: thrust acts along the nose, use the tilt from before the loss
+        accVert = (dot3(cleanAcc_, nose_) * lostTiltCos_ - 1.0f) * GRAVITY;
+    } else {
+        // Tumbling, still climbing (COAST only lasts until apogee): the direction is unknown
+        // but the drag is not, and it opposes a mostly vertical climb. The tumble also adds
+        // rotation to what the accelerometer feels, so this over-brakes; once the estimate
+        // reaches zero speed it holds there and the baro leads until the apogee rule fires.
+        accVert = s_.v > 0 ? -GRAVITY - accNorm * GRAVITY : 0.0f;
+    }
     s_.acc_vert = accVert;
 
     // 4. Kalman prediction, gain-scheduled by flight phase
     switch (s_.state) {
         case STATE_READY: kf_.predict(dt, accVert, 0.3f, 0.02f); break;
-        case STATE_BOOST: kf_.predict(dt, accVert, 2.0f, 0.02f); break;
-        case STATE_COAST: kf_.predict(dt, accVert, 1.0f, 0.02f); break;
+        case STATE_BOOST: kf_.predict(dt, accVert, s_.att_lost ? 20.0f : 2.0f, 0.02f); break;
+        case STATE_COAST:
+            if (s_.att_lost) kf_.predict(dt, accVert + kf_.bias(), 15.0f, 0.0f);   // tumbling: rough drag model
+            else kf_.predict(dt, accVert, 1.0f, 0.02f);
+            break;
         default:
             // under canopy the IMU is ignored (swinging corrupts it): constant-velocity model
             kf_.predict(dt, kf_.bias(), 5.0f, 0.0f);   // canopy shock can be several g
@@ -171,7 +309,6 @@ void FlightEstimator::updateImu(uint32_t t_ms, float dt, const float accG[3], co
     s_.v = kf_.v();
     s_.bias = kf_.bias();
     s_.q[0] = att_.q0; s_.q[1] = att_.q1; s_.q[2] = att_.q2; s_.q[3] = att_.q3;
-    s_.tilt_deg = att_.tiltDeg(upAxis);
     if (s_.liftoff_ms) {
         if (s_.h > s_.max_h) s_.max_h = s_.h;
         if (s_.v > s_.max_v) s_.max_v = s_.v;
@@ -205,7 +342,9 @@ void FlightEstimator::updateBaro(uint32_t t_ms, float pressurePa) {
     switch (s_.state) {
         case STATE_READY: sigma = 0.5f; break;
         case STATE_BOOST: sigma = 100.0f; break;                    // transonic / thrust: barely trusted
-        case STATE_COAST: sigma = 1.0f + 0.1f * fabsf(s_.v); break; // trusted more as it slows
+        case STATE_COAST:                                           // trusted more as it slows
+            sigma = s_.att_lost ? 3.0f + 0.05f * fabsf(s_.v) : 1.0f + 0.1f * fabsf(s_.v);
+            break;
         default: sigma = 1.0f; break;                               // descent: baro-led
     }
     bool force = baroRejectRun_ >= 10;
@@ -251,6 +390,24 @@ void FlightEstimator::runFsm(uint32_t t_ms) {
                 } else {
                     burnoutCand_ = 0;
                 }
+            }
+            if (s_.att_lost) {
+                // Tumbling: the velocity estimate is rough, but near apogee a tumbling body
+                // feels almost no drag (flight 1: under 0.5 g from T+2.75 s, ~1 g once falling
+                // at terminal speed), so a quiet accelerometer marks the top.
+                if (s_.state == STATE_COAST && t_ms - lostMs_ >= lostApogeeAfterMs && fLp_ < lostApogeeG) {
+                    if (!lowDragSince_) lowDragSince_ = t_ms;
+                    if (t_ms - lowDragSince_ >= lostApogeeHoldMs) {
+                        apogee_ms_ = lowDragSince_;
+                        kf_.setVelocity(0);
+                        s_.v = 0;
+                        emit(apogee_ms_, EVT_APOGEE);
+                        setState(STATE_APOGEE, t_ms);
+                    }
+                } else {
+                    lowDragSince_ = 0;
+                }
+                break;
             }
             if (t_ms - s_.liftoff_ms >= apogeeLockoutMs && v <= 0) {
                 if (!apogeeCand_) apogeeCand_ = t_ms;

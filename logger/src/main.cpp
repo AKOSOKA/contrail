@@ -8,6 +8,8 @@
 //   loop()                       USB serial console (help / status / dump / erase / recal)
 
 #include <Arduino.h>
+#include <esp_system.h>
+#include <stdarg.h>
 #include "app.h"
 #include "cal_store.h"
 #include "config.h"
@@ -35,6 +37,8 @@ static FlightEstimator est;
 static CalData cal;
 static bool haveCal = false;
 static bool lsmCalOk = false;
+static AlignCal align;            // airframe nose axis (calibration firmware `align`)
+static bool haveAlign = false;
 
 static bool lsmCalMatches() {
     return haveCal && cal.lsm_acc_fs_g == sensors.imuAccFsG && cal.lsm_gyro_fs_dps == sensors.imuGyroFsDps;
@@ -115,6 +119,43 @@ static void fillHeader(LogHeader &h, uint8_t type, uint32_t t, uint8_t state) {
     h.state = state;
 }
 
+// One line of text into the log (stored calibration, late sensors). 55 characters at most.
+static void logText(const char *fmt, ...) {
+    if (!loggingWanted()) return;
+    TextRec r;
+    memset(&r, 0, sizeof(r));
+    fillHeader(r.hdr, REC_TEXT, millis(), est.snap().state);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(r.text, sizeof(r.text), fmt, ap);
+    va_end(ap);
+    flightLog.push(&r);
+}
+
+// The stored calibration as text, so a log can be re-processed without the bench printout.
+static void logCalText() {
+    logText("cal ver=%u fs=%ug/%udps lsm=%u adxl=%u gyro=%u scale=%u", cal.version, cal.lsm_acc_fs_g, cal.lsm_gyro_fs_dps,
+            cal.lsm_acc.valid, cal.adxl.valid, cal.gyro_valid, cal.adxl_scale_valid);
+    const AccelCal *acc[2] = {&cal.lsm_acc, &cal.adxl};
+    const char *nm[2] = {"lsm", "adxl"};
+    for (int k = 0; k < 2; k++) {
+        for (int r = 0; r < 3; r++)
+            logText("%s_M%d %.6f %.6f %.6f", nm[k], r, acc[k]->M[r * 3], acc[k]->M[r * 3 + 1], acc[k]->M[r * 3 + 2]);
+        logText("%s_b %.6f %.6f %.6f rms %.5f", nm[k], acc[k]->b[0], acc[k]->b[1], acc[k]->b[2], acc[k]->rms_err_g);
+    }
+    logText("gyro_bias %.5f %.5f %.5f T %.1f", cal.gyro_bias_dps[0], cal.gyro_bias_dps[1], cal.gyro_bias_dps[2],
+            cal.gyro_temp_c);
+    if (cal.adxl_scale_valid)
+        logText("adxl_scale %.5f %.5f %.5f rms %.4f", cal.adxl_scale[0], cal.adxl_scale[1], cal.adxl_scale[2],
+                cal.adxl_scale_rms);
+    const float *n = est.noseAxis();
+    logText("nose %.5f %.5f %.5f %s", n[0], n[1], n[2], haveAlign ? "measured" : "default");
+    if (haveAlign)
+        logText("align mark %.4f %.4f %.4f rms %.2f n %u", align.mark[0], align.mark[1], align.mark[2], align.rms_deg,
+                align.positions);
+    logText("fifo imu=%u adxl=%u", sensors.imuFifo, sensors.highgFifo);
+}
+
 // Called from inside est.updateImu()/updateBaro() on the sensor task.
 static void onFlightEvent(const FlightEvent &e, void *) {
     if (!loggingWanted()) return;
@@ -138,6 +179,8 @@ static void onFlightEvent(const FlightEvent &e, void *) {
         for (int i = 0; i < 4; i++) c.q[i] = s.q[i];
         c.pad_temp_c = s.pad_temp_c;
         c.baro_scale = s.baro_scale;
+        for (int i = 0; i < 3; i++) c.highg_zero[i] = s.highg_zero[i];
+        c.highg_zero_ok = s.highg_zero_ok;
         flightLog.push(&c);
     }
 }
@@ -162,7 +205,10 @@ static void logBoot() {
     b.boot_temp_c = a.bootTempC;
     b.pad_temp_c = a.padTempC;
     b.pad_temp_src = a.padTempSrc;
+    b.reset_reason = (uint8_t)esp_reset_reason();
+    b.present_at_boot = sensors.presentAtBoot;
     flightLog.push(&b);
+    logCalText();
 }
 
 // ---------------------------------------------------------------- sensor task
@@ -192,11 +238,19 @@ static void sensorTask(void *) {
     ImuRaw imu = {};
     HighGRaw hg = {};
     BaroRaw baro = {};
+    static ImuRaw ib[16];
+    static HighGRaw hb[16];
+    float hgCal[3] = {0, 0, 0};       // latest ADXL375 reading, bench calibration applied
+    bool hgClipNow = false;
+    uint32_t hgMs = 0;                // millis() of hgCal
     // per-log-interval accumulators
-    double sumA[3] = {}, sumG[3] = {};
-    int nImu = 0;
-    float hgPeakMag = -1, hgPeak[3] = {};
+    double sumA[3] = {}, sumG[3] = {}, sumH[3] = {};
+    int nImu = 0, nHg = 0;
+    float hgPeakMag = 0;
+    uint8_t sat = 0;
+    bool fusedAny = false;
     uint32_t clipsAtLast = 0;
+    bool baroSeen = false;
 
     for (;;) {
         vTaskDelayUntil(&wake, period);
@@ -214,35 +268,82 @@ static void sensorTask(void *) {
             est.recalibrate(t);
         }
 
-        bool hgOk = sensors.readHighG(hg);
-        if (hgOk) {
-            float in[3] = {hg.ax, hg.ay, hg.az}, c[3] = {hg.ax, hg.ay, hg.az};
-            if (cal.adxl.valid) calApplyAccel(cal.adxl, in, c);
-            float mag = sqrtf(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
-            if (mag > hgPeakMag) { hgPeakMag = mag; memcpy(hgPeak, c, sizeof(hgPeak)); }
+        // ADXL375: every sample since the last tick (FIFO), averaged for the estimator
+        int nh = sensors.readHighGBatch(hb, 16);
+        if (nh > 0) {
+            float m[3] = {0, 0, 0};
+            hgClipNow = false;
+            for (int k = 0; k < nh; k++) {
+                float in[3] = {hb[k].ax, hb[k].ay, hb[k].az}, c[3] = {hb[k].ax, hb[k].ay, hb[k].az};
+                if (cal.adxl.valid) calApplyAccel(cal.adxl, in, c);
+                float mag = sqrtf(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+                if (mag > hgPeakMag) hgPeakMag = mag;
+                for (int i = 0; i < 3; i++) { m[i] += c[i] / nh; sumH[i] += c[i]; }
+                if (hb[k].clip) { hgClipNow = true; sat |= 4; }
+                nHg++;
+            }
+            memcpy(hgCal, m, sizeof(hgCal));
+            hgMs = t;
+            hg = hb[nh - 1];
             portENTER_CRITICAL(&gLock);
-            if (mag > app.highgPeak) app.highgPeak = mag;
+            if (hgPeakMag > app.highgPeak) app.highgPeak = hgPeakMag;
             portEXIT_CRITICAL(&gLock);
         }
+        bool hgFresh = sensors.highg.present && hgMs && t - hgMs <= 5;
 
-        bool imuOk = sensors.readImu(imu);
-        if (imuOk) {
+        // IMU: every sample since the last tick, each fed to the estimator
+        int ni = sensors.readImuBatch(ib, 16);
+        if (ni > 0) {
             uint32_t us = micros();
-            float dt = (us - lastImuUs) * 1e-6f;
+            float dt = (us - lastImuUs) * 1e-6f / ni;   // FIFO samples are evenly spaced
             lastImuUs = us;
-            float in[3] = {imu.ax, imu.ay, imu.az}, acc[3] = {imu.ax, imu.ay, imu.az};
-            float gin[3] = {imu.gx, imu.gy, imu.gz}, gyro[3] = {imu.gx, imu.gy, imu.gz};
-            if (lsmCalOk) {
-                if (cal.lsm_acc.valid) calApplyAccel(cal.lsm_acc, in, acc);
-                calApplyGyro(cal, gin, gyro);   // the estimator removes any remaining bias on the pad
+            for (int k = 0; k < ni; k++) {
+                const ImuRaw &r = ib[k];
+                ImuInput in;
+                float raw[3] = {r.ax, r.ay, r.az}, gin[3] = {r.gx, r.gy, r.gz};
+                memcpy(in.acc, raw, sizeof(raw));
+                memcpy(in.gyro, gin, sizeof(gin));
+                if (lsmCalOk) {
+                    if (cal.lsm_acc.valid) calApplyAccel(cal.lsm_acc, raw, in.acc);
+                    calApplyGyro(cal, gin, in.gyro);   // the estimator removes any remaining bias on the pad
+                }
+                in.accClip = r.accClip;
+                in.gyroClip = r.gyroClip;
+                in.highgValid = hgFresh;
+                in.highgClip = hgClipNow;
+                memcpy(in.highg, hgCal, sizeof(hgCal));
+                est.updateImu(t, dt, in);
+                if (est.snap().fused) fusedAny = true;
+                sumA[0] += r.ax; sumA[1] += r.ay; sumA[2] += r.az;
+                sumG[0] += r.gx; sumG[1] += r.gy; sumG[2] += r.gz;
+                if (r.accClip) sat |= 1;
+                if (r.gyroClip) sat |= 2;
+                nImu++;
             }
-            est.updateImu(t, dt, acc, gyro);
-            sumA[0] += imu.ax; sumA[1] += imu.ay; sumA[2] += imu.az;
-            sumG[0] += imu.gx; sumG[1] += imu.gy; sumG[2] += imu.gz;
-            nImu++;
+            imu = ib[ni - 1];
         }
 
-        if (tick % BARO_DIVIDER == 0 && sensors.readBaro(baro)) est.updateBaro(t, baro.pressurePa);
+        if (tick % BARO_DIVIDER == 0 && sensors.readBaro(baro)) {
+            est.updateBaro(t, baro.pressurePa);
+            if (!baroSeen) {
+                baroSeen = true;
+                // The BMP280 missed power-on (sensor board plugged in afterwards): its first
+                // reading is still close to air temperature if it comes within a few minutes.
+                bool noTemp;
+                portENTER_CRITICAL(&gLock);
+                noTemp = isnan(app.bootTempC);
+                portEXIT_CRITICAL(&gLock);
+                if (noTemp && t < LATE_BOOT_TEMP_MS && baro.tempC > -60 && baro.tempC < 100 && !est.inFlight()) {
+                    portENTER_CRITICAL(&gLock);
+                    app.bootTempC = baro.tempC;
+                    portEXIT_CRITICAL(&gLock);
+                    padTempChoose();
+                    est.setPadTempC(padTempInUse());
+                    logText("baro late +%.1fs: pad temp %.1f C", t / 1000.0f, baro.tempC);
+                    Serial.printf("BMP280 appeared %.1f s after power-on: pad temperature %.1f C\n", t / 1000.0f, baro.tempC);
+                }
+            }
+        }
 
         // 100 Hz: log record + publish state to the other tasks
         if (tick % (SENSOR_HZ / LOG_FLIGHT_HZ) == 0) {
@@ -255,8 +356,11 @@ static void sensorTask(void *) {
                 for (int i = 0; i < 3; i++) {
                     r.acc_mg[i] = c16(sumA[i] / nImu * 1000);
                     r.gyro_ddps[i] = c16(sumG[i] / nImu * 10);
-                    r.highg_cg[i] = c16(hgPeak[i] * 100);
+                    r.highg_cg[i] = nHg ? c16(sumH[i] / nHg * 100) : 0;
                 }
+                r.highg_peak_dg = (uint16_t)constrain(lroundf(hgPeakMag * 10), 0L, 65535L);
+                r.n_imu = (uint8_t)min(nImu, 255);
+                r.sat = sat;
                 r.pressure_pa = baro.pressurePa;
                 r.temp_cc = c16(baro.tempC * 100);
                 r.baro_h = s.baro_h;
@@ -268,7 +372,7 @@ static void sensorTask(void *) {
                 r.tilt_cdeg = c16(s.tilt_deg * 100);
                 r.clips = (uint8_t)min<uint32_t>(255, s.imu_clips - clipsAtLast);
                 r.flags = (s.baro_rejected ? 1 : 0) | (sensors.imu.present ? 2 : 0) | (sensors.highg.present ? 4 : 0) |
-                          (sensors.baro.present ? 8 : 0);
+                          (sensors.baro.present ? 8 : 0) | (fusedAny ? 16 : 0) | (s.att_lost ? 32 : 0);
                 if (flightRate(s, t)) {
                     flightLog.push(&r);
                 } else {
@@ -284,12 +388,16 @@ static void sensorTask(void *) {
                 }
             }
             clipsAtLast = s.imu_clips;
-            sumA[0] = sumA[1] = sumA[2] = sumG[0] = sumG[1] = sumG[2] = 0;
-            nImu = 0;
-            hgPeakMag = -1;
+            sumA[0] = sumA[1] = sumA[2] = sumG[0] = sumG[1] = sumG[2] = sumH[0] = sumH[1] = sumH[2] = 0;
+            nImu = nHg = 0;
+            hgPeakMag = 0;
+            sat = 0;
+            fusedAny = false;
 
             portENTER_CRITICAL(&gLock);
             app.snap = s;
+            app.imuFifo = sensors.imuFifo;
+            app.highgFifo = sensors.highgFifo;
             app.imu = imu;
             app.highg = hg;
             app.baro = baro;
@@ -301,9 +409,14 @@ static void sensorTask(void *) {
         }
 
         if (tick % SENSOR_HZ == 0 && !est.inFlight()) {
-            bool hadImu = sensors.imu.present;
+            bool hadImu = sensors.imu.present, hadHg = sensors.highg.present;
             sensors.reprobe();
-            if (!hadImu && sensors.imu.present) updateLsmCal();
+            if (!hadImu && sensors.imu.present) {
+                updateLsmCal();
+                logText("imu late +%.1fs: cal %s fifo %u", t / 1000.0f, lsmCalOk ? "applied" : "NOT applied",
+                        sensors.imuFifo);
+            }
+            if (!hadHg && sensors.highg.present) logText("adxl late +%.1fs: fifo %u", t / 1000.0f, sensors.highgFifo);
         }
     }
 }
@@ -384,6 +497,7 @@ static void commsTask(void *) {
         }
         portalService();
 
+        displayService(now);
         if (now - lastScreen >= SCREEN_INTERVAL_MS) {
             lastScreen = now;
             displayUpdate(now);
@@ -414,6 +528,20 @@ void setup() {
     portENTER_CRITICAL(&gLock);
     app.calAdxl = haveCal && cal.adxl.valid;
     portEXIT_CRITICAL(&gLock);
+    haveAlign = alignLoad(align);
+    portENTER_CRITICAL(&gLock);
+    app.alignOk = haveAlign;
+    portEXIT_CRITICAL(&gLock);
+    if (haveAlign) {
+        est.setNoseAxis(align.nose);
+        Serial.printf("Airframe alignment stored: nose axis [%+.4f %+.4f %+.4f] (fit %.2f deg over %u positions)\n",
+                      align.nose[0], align.nose[1], align.nose[2], align.rms_deg, align.positions);
+    } else {
+        const float n[3] = NOSE_AXIS_DEFAULT;
+        est.setNoseAxis(n);
+        Serial.printf("No airframe alignment stored (run `align` in the calibration firmware): nose axis [%+.0f %+.0f %+.0f]\n",
+                      n[0], n[1], n[2]);
+    }
     displayBegin();
     flightLog.begin();
     sensors.begin();

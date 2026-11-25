@@ -13,7 +13,7 @@ calibration firmware in [`calibration/`](../calibration), not the flight firmwar
 
 1. [Overview](#1-overview)
 2. [Before you start](#2-before-you-start)
-3. [Step-by-step: full calibration session](#3-step-by-step-full-calibration-session)
+3. [Step-by-step: full calibration session](#3-step-by-step-full-calibration-session) (accel, ADXL scale, gyro, verify, airframe alignment, gyro and baro checks)
 4. [What each procedure does, and why](#4-what-each-procedure-does-and-why)
 5. [How the flight firmware uses the results](#5-how-the-flight-firmware-uses-the-results)
 6. [Troubleshooting](#6-troubleshooting)
@@ -32,6 +32,10 @@ calibration firmware in [`calibration/`](../calibration), not the flight firmwar
 | Calibration check | Both accels and the gyro | Nothing (it only checks) | `verify` | No |
 | Barometer health | BMP280 | Nothing (noise, drift and spikes are measured) | `baro` | No. Ground pressure is measured on the pad at every boot |
 | I2C bus budget | All three sensors | Nothing (checks the bus keeps up at flight rates) | `bus` | No |
+| Airframe alignment | IMU, inside the assembled rocket | Which way the nose points in the IMU's frame (board tilt in the bay) | `align`: nose up, then roll in a cradle | Yes (NVS key `align`) |
+| Gyro scale check | IMU gyro | Nothing (checks against a known rotation rate) | `live` + a phone or turntable | No |
+| Baro height check | BMP280 | Nothing (checks height per pascal against a map) | `baro` at the bottom and top of a hill | No |
+| Pad zero (automatic) | Gyro bias and ADXL375 offset | Turn-on and temperature shifts since the bench | Flight firmware, every pad calibration, and tracked while Ready | Logged, not stored |
 
 Everything is stored in the ESP32's NVS (non-volatile storage). That means you can flash the
 calibration firmware, calibrate, then flash the flight firmware and it keeps the numbers. A full
@@ -47,23 +51,30 @@ earlier drift problems in this project's flight data to exactly this kind of IMU
 **You need:**
 - The logger board with the IMU (LSM6DS3 at 0x6B on the current build), ADXL375 and BMP280 wired to I2C on SDA 46 / SCL 45.
 - A flat, level, solid surface (a desk is fine; a spirit level helps).
-- Ideally a square-sided block or 3D-printed cube the board can be screwed or taped to, so each
-  face can sit flat. Calibrating the board inside its final mount/sled is even better, because the
-  numbers then also absorb any tilt in how the sensors are soldered.
+- A square-sided block or 3D-printed calibration cube the board (or its sled) screws into, so
+  each face sits flat. See [4.9](#49-printed-jigs) for what makes a good printed one. Calibrating
+  the board in its final sled is even better, because the numbers then also absorb any tilt in
+  how the sensors are soldered.
+- For `align`: the assembled rocket and a cradle it can roll in (a V-block or the printed
+  alignment tool, see [4.7](#47-airframe-alignment-align)).
 - A USB cable and a serial monitor at 115200 baud (PlatformIO's monitor is set up in
   `calibration/platformio.ini`).
 
 **Rules that apply to everything:**
 - Calibrate with the sensors **rigidly** attached. If a sensor breakout can wobble on its wires or
   headers, the calibration is meaningless.
-- Let the board warm up for about 5 minutes after power-on first. MEMS offsets shift with
-  temperature, mostly during the first few minutes.
+- **Calibrate at the temperature the board runs at, not room-cold.** Power it on and leave it
+  15 to 20 minutes first, ideally with a box or cloth over it so it warms the way it does in the
+  closed bay. On flight 1 the board went from 12 °C to 24 °C in the bay before launch. That
+  matters most for the accelerometer fit (`accel6`), which is not redone on the pad. The gyro
+  bias and the ADXL375 offset *are* re-measured on the pad every flight, so their bench
+  temperature matters less.
 - Any time you re-mount or re-solder a sensor, calibrate again.
 - Press **Enter** to abort a running procedure.
 
 ## 3. Step-by-step: full calibration session
 
-Do these in order. Total time is about 10 minutes.
+Do these in order. Steps 1 to 6 take about 10 minutes plus the warm-up; step 7 needs the assembled rocket; steps 8 and 9 are checks you can do another day.
 
 ### Step 1: flash and check the sensors
 
@@ -109,6 +120,12 @@ at boot). The ADXL375 has one fixed ±200 g range, so there's nothing to set for
    Saved to NVS.
    ```
 8. If it says `FAIL`, nothing is saved. Run `accel6` again on a steadier surface.
+
+**Using a printed cube:** screw the board (or its sled) into the cube so it can't shift, rest
+each face on the same flat spot of the desk, and keep your hands off it during the capture. The
+cube's faces define the "true" axes, so a cube that is not square puts its error straight into
+the fit (1° out of square is about 0.017 g of cross-axis error). Check it against a set square
+before using it ([4.9](#49-printed-jigs)).
 
 Faces are detected from the IMU, and the ADXL375's faces are matched afterwards, so it doesn't
 matter if the ADXL375 is mounted rotated relative to the IMU, or how large its offset is. If the board moves during a capture, that face is rejected
@@ -157,15 +174,69 @@ This must be done **after** `accel6`, and re-done whenever `accel6` is re-run (r
 3. Repeat in two or three different orientations. A calibration that only passes one way up
    wasn't fitted properly.
 
-### Step 7 (optional): barometer and I2C bus checks
+### Step 7: airframe alignment (`align`)
+
+Do this with the logger mounted in the rocket exactly as it flies. Redo it whenever the board,
+its sled or the av-bay is rebuilt or could seat differently. Full background in
+[4.7](#47-airframe-alignment-align).
+
+1. Assemble the rocket (motor optional) with the logger powered from USB or its battery.
+2. Type `align` (or `align 8` for eight roll positions instead of four).
+3. **Step 1, nose up:** stand the rocket nose up, roughly vertical (leaning in a corner is fine),
+   and let go. It captures after 1 s of stillness (3 s capture). This only tells nose from tail.
+4. **Step 2, roll:** lay the rocket in the cradle with your reference mark (for example the rail
+   buttons) facing straight up, and let go. Then roll it about its long axis about 90° at a time
+   (45° for `align 8`), letting go each time. Each position captures by itself once it's still;
+   positions closer than about 54° (27° for `align 8`) to an earlier one are ignored. Don't slide it along the
+   cradle between positions.
+5. It prints the nose axis, how far it is from the board's -Y axis (the board tilt in the bay),
+   the fit residual and the cradle slope, then saves if it passes:
+   ```
+   airframe alignment: nose [+0.0123 -0.9962 +0.0864] (5.01 deg from -Y), mark [...],
+     4 positions, fit rms 0.08 deg, cradle slope +1.92 deg
+   Saved to NVS (key 'align'). The logger uses it from its next boot.
+   ```
+6. `align show` prints it again; `align clear` erases it (the logger then assumes nose = -Y).
+
+### Step 8 (recommended): gyro known-rate check
+
+This checks the gyro's scale and signs against something whose rotation rate you know. Nothing is
+stored; it's a pass/fail check you redo after any hardware change. Pick one reference:
+
+- **A phone** (any recent phone gyro is good to 1 to 2%). Install a sensor app that shows rotation
+  rate, for example *phyphox* ("Gyroscope (rotation rate)"). Tape or strap the phone and the
+  logger flat to the same stiff board or the calibration cube, with the phone's axes parallel to
+  the board's.
+- **A record turntable**: 33⅓ rpm is exactly 200 °/s, 45 rpm is 270 °/s (turntables hold speed to
+  well under 1%). Tape the board flat near the centre.
+- **A lazy Susan or office chair** with the phone on it, if you have neither.
+
+Then:
+1. Type `live`. It streams CSV at 10 Hz; the calibrated gyro columns are `cgx,cgy,cgz` (°/s).
+2. Spin about one board axis at a steady rate for 5 to 10 s. Note the steady `cg` value for that
+   axis and the phone's (or the turntable's) rate. On a turntable, the axis pointing up reads
+   +200 °/s if the platter turns anticlockwise seen from above, -200 °/s if clockwise.
+3. Repeat for the other two axes (put the cube on another face).
+4. **Pass:** each axis within 3% of the reference, the right sign (right-hand rule: thumb along
+   +axis, fingers curl the positive way), and the two off axes near zero. A wrong sign or an axis
+   swap is a wiring or driver fault; fix it before flying. 3 to 5% is worth noting; over 5% means
+   something is wrong with the IMU or its configuration.
+
+Press Enter to stop `live`. With a phone you can also save its log and the `live` output and
+compare them offline.
+
+### Step 9 (optional): barometer, height and I2C bus checks
 
 - `baro 120`: leave the board still, out of drafts and sun, for 2 minutes. It prints ground
   pressure, noise in metres, drift over the test, and any spikes. You want `PASS: flat and
   stable`.
+- **Height check** (no vacuum chamber needed, see [4.5](#45-barometer-bench-test-baro)): run
+  `baro 60` at the bottom and the top of a hill or tall building whose height difference you know
+  from a map, then at the bottom again, and compare.
 - `bus 10 833 800 100`: runs the three sensors at flight-like rates for 10 s and prints the rates
   actually achieved, read times, late reads and I2C errors. You want `PASS` with zero errors.
 
-### Step 8: back to flight firmware
+### Step 10: back to flight firmware
 
 1. Type `show` and keep a copy of the printout (it ends in a `JSON {...}` line) with your flight
    notes.
@@ -254,11 +325,11 @@ that axis's scale isn't determined. Every factor must be between 0.85 and 1.15, 
 further out points to a wiring or mounting problem. The RMS magnitude mismatch after the fit must
 be under 3%.
 
-**Early boost as a reference.** The motor burn itself, which sits between 2 g and the IMU's range for most
-motors, is another chance to compare the two sensors. This isn't used yet: the flight log
-currently stores the LSM6DSO32 as a raw average and the ADXL375 as a calibrated peak per log row,
-and those can't be compared like-for-like. If the flight log later records a calibrated ADXL375
-average over the same window as the LSM6DSO32 average, the same fit can be run after a flight.
+**Early boost as a reference.** The motor burn itself, which sits between 2 g and the IMU's range
+for most motors, is another chance to compare the two sensors. Since the flight-2 firmware the
+flight log stores the ADXL375 as a calibrated **mean** over each log row (`hx_g,hy_g,hz_g`, same
+window as the IMU average) plus its peak in `hg_peak_g`, so after a flight the same fit can be run
+on the boost rows where the IMU isn't clipped (`sat` column 0).
 
 ### 4.3 Gyro bias (`gyro`)
 
@@ -274,13 +345,15 @@ stored per axis along with the noise level and the chip temperature at the time.
 rejected if the accelerometer or gyro spread shows the board moved. It also reports drift between
 the first and second half of the capture, so you can see whether the board was still warming up.
 
-**What it doesn't do.** Gyro scale-factor calibration needs a turntable or another known rotation
-rate. RocketLoggerV2.md section 3.4 notes bias removal is usually enough for short flights, so
-it isn't done.
+**What it doesn't do.** It doesn't correct the gyro's scale factor. That is checked, not
+calibrated, against a known rate (Step 8, [4.8](#48-gyro-known-rate-check)). RocketLoggerV2.md
+section 3.4 notes bias removal is usually enough for short flights.
 
-**In flight.** Bias drifts with temperature, so the flight firmware also re-estimates the
-remaining gyro bias while it sits still on the pad. The stored value gives it a good starting
-point.
+**In flight.** Bias moves with temperature and changes a little at every power-on, so the flight
+firmware re-measures it in its pad calibration, and keeps following it slowly (30 s time
+constant) while the rocket sits still in Ready, so it tracks the board warming up in the bay. On
+flight 1 the pad calibration was 22 minutes old at liftoff and the bias had moved by up to
+0.74 °/s; that tracking is the fix. The stored bench value only gives it a starting point.
 
 ### 4.4 Verify (`verify`)
 
@@ -301,6 +374,31 @@ oversampling, IIR filter coefficient 16) and the tool reports:
 
 It passes if drift is under 1 m, noise under 0.5 m, and the largest step under 1 m.
 
+**Height check against a map (instead of a vacuum chamber).** What matters for flight data is the
+*height per pascal*, not the absolute pressure: the logger measures ground pressure on the pad
+and only uses differences from it. So taking the board to sea level and comparing with a weather
+report only checks the absolute offset, which cancels out anyway. Instead, check a known height
+difference:
+
+1. Find two places with a known height difference of at least 100 m, ideally 200 m or more: map
+   spot heights or trig points at the bottom and top of a hill road, or the ground floor and roof
+   of a tall building with a published height.
+2. Run the calibration firmware from a battery or laptop. At the bottom, let the board settle out
+   of the wind for a few minutes, run `baro 60`, and note `p0` and the outdoor air temperature (a
+   thermometer in the shade, not the board's own reading, which runs warm).
+3. Go up, repeat at the top, then come back and repeat at the bottom. Average the two bottom
+   readings to cancel weather drift. Keep the whole run under an hour.
+4. Work out the height difference with the mean air temperature T in °C:
+   ```
+   dh = 29.27 * (T + 273.15) * ln(p_bottom / p_top)     (m)
+   ```
+5. **Pass:** within 2% of the map difference (plus about 1 m for the sensor's relative accuracy).
+   A larger error at the right temperature means a sensor problem; a matching result means any
+   difference in flight comes from temperature, lag or venting, not the sensor.
+
+The temperature matters: using 15 °C on a 5 °C day reads 3.5% high. The flight firmware takes it
+from the BMP280 at power-on (or from the portal's *Pad air temperature*), as below.
+
 **Why it isn't stored.** Ground pressure changes with the weather by several hPa a day, which
 is tens of metres of altitude. The flight firmware averages p0 on the pad in its Calibration state
 at every boot instead (RocketLoggerV2.md section 3.4, "Barometer calibration").
@@ -316,6 +414,11 @@ calibration firmware. This test is
 pre-flight checklist item 2: it proves the sensor is quiet and steady, so a bad sensor or a
 draft-prone mounting gets caught on the bench.
 
+If the BMP280 isn't answering at power-on (the sensor board is plugged in after the battery),
+the flight firmware takes the pad temperature from its first reading instead, as long as that
+comes within 3 minutes of power-on, and logs a `baro late` note. After that it falls back to
+15 °C, so plug the sensor board in promptly or set *Pad air temperature* in the portal.
+
 ### 4.6 I2C bus budget (`bus`)
 
 **What it checks.** All three sensors share one 400 kHz I2C bus. RocketLoggerV2.md section 3.3
@@ -326,6 +429,69 @@ errors. It also gives the bus load, both theoretical and measured.
 
 **Why.** The bit-count estimate ignores driver overhead, clock stretching and bus capacitance.
 Rising read times, late reads or any I2C errors on the bench mean flight data would have gaps.
+
+### 4.7 Airframe alignment (`align`)
+
+**What it measures.** Which direction the rocket's nose points in the IMU's own axes. The flight
+firmware needs it to know the rocket's tilt from vertical, to separate roll (spin about the long
+axis) from pitch and yaw, and to know when the gyro has clipped on an axis that matters. Before
+this step the firmware assumed the board's -Y axis points at the nose. On flight 1 the
+telemetry tilt read 95° on the rail because the setting was +Z, and the 13° the IMU saw on the
+rail couldn't be split into rail angle and board tilt in the bay.
+
+**How it works.** Lying in a cradle and rolled about its long axis, the rocket's gravity readings
+all sit on a cone around the nose axis (a flat circle if the cradle is level). The nose axis is
+the normal of the plane through them, found as the eigenvector of their covariance with the
+smallest eigenvalue. A cradle that slopes along the rocket only shifts the plane, so the axis is
+still right; the slope is reported. The nose-up capture only picks the sign (nose, not tail).
+The first roll position's "up" direction is stored as the reference mark.
+
+**Checks before saving:** fit residual under 0.5°, readings spread right round the rocket (not
+rocked back and forth), cradle slope under 10°, and the nose-up capture within 30° of the result.
+
+**What makes a good cradle.** Two V-blocks (or a printed alignment tool with two V supports) at
+least a third of the rocket's length apart, so the tube rolls about its own centreline. It
+doesn't need to be level, but it must not rock. The tube must be straight where it touches the
+V's: a creased or bent tube (as on flight 1) gives a wrong axis. Mark the roll positions on the
+tool if you like, but they don't need to be exact; ±10° is fine.
+
+**Accuracy.** About as good as the accelerometer calibration: typically 0.1 to 0.3°.
+
+**Mount it the same way every time.** If the sensor board unplugs or comes out of the bay to
+connect the battery, it must go back in exactly the same position (keyed sled, screws, not foam
+or tape), or the alignment is wrong for that flight. If it can't, redo `align` after every
+rebuild. The pad tilt the logger reports in Ready is a quick check: on a vertical rail it should
+match the rail angle.
+
+### 4.8 Gyro known-rate check
+
+**What it checks.** The gyro's scale factor (the datasheet allows a few percent), its signs and
+axis order. A scale error turns directly into attitude error during fast rotation: 3% of a 90°
+pitch-over is about 3°. A wrong sign or swapped axis makes the attitude useless.
+
+**Why it's a check and not a calibration.** Bias removal is the big one for short flights (4.3),
+and a hand-held reference is only good to about 1 to 2%, not much better than the chip. So the
+check catches faults rather than tuning numbers. If it shows a consistent error over 3% on an
+axis on two different references, that's worth adding as a correction later.
+
+**Why the off axes matter.** If the board is tilted on the turntable, the spin shows up on two
+axes. The rate is then the length of the whole vector, sqrt(cgx² + cgy² + cgz²), not one axis.
+
+### 4.9 Printed jigs
+
+**Calibration cube (for `accel6`).** The six faces are the reference, so:
+- Print it with the faces you will rest it on against the print bed or as vertical walls, not
+  on top surfaces, and with enough walls and infill (4 walls, 30%+) that it doesn't flex.
+- Check every pair of adjacent faces with a set square: a gap of 0.5 mm over 30 mm is 1°.
+  Sand or reprint until it's square.
+- Hold the board (or its sled) with screws or a snug pocket, PCB parallel to one face. A board
+  that rocks in the pocket ruins the fit.
+- Rest it on the same flat, hard spot for every face, not a mat or tablecloth.
+
+**Alignment tool (for `align`).** Two V-blocks joined by a stiff rail, sized for the body tube,
+far enough apart to support the tube near each end of the av-bay section and the fin can. A 90°
+V is a good default. Optional: a collar with 4 or 8 flats, or engraved marks every 45° or 90°,
+to make the roll positions repeatable.
 
 ## 5. How the flight firmware uses the results
 
@@ -343,18 +509,39 @@ record and the helper functions. The flight firmware (`logger/`) already include
   it uses those.
 - The flight firmware ignores the IMU calibration if it was taken at different ranges from
   the ones the firmware runs.
-- Not from this tool, but measured by the flight firmware itself at every power-up: ground
-  pressure p0 and the remaining gyro bias (10 s still on the pad, redone by *Recalibrate on pad*
-  in the WiFi portal or `recal` on USB), and the pad air temperature for the baro height scale
-  (see 4.5).
+- `alignLoad(align)` reads key `align` in the same namespace: the nose axis from `align`. Without
+  it the firmware uses nose = -Y and says so at boot and in the log.
+- Not from this tool, but measured by the flight firmware itself on the pad (10 s still, at
+  power-up and again with *Recalibrate on pad* in the WiFi portal or `recal` on USB):
+  - ground pressure p0,
+  - the remaining gyro bias,
+  - the **ADXL375 offset**: its reading is re-zeroed so it agrees with the (better) IMU on gravity.
+    Flight 1 showed the ADXL375 offsets had moved about 0.2 g per axis since the bench
+    calibration. A shift over 1 g on any axis is refused as a fault and flagged
+    (`adxl_zero_ok` 0 in the log, *ADXL pad zero: not done* in the portal),
+  - and the pad air temperature for the baro height scale (see 4.5).
+- While it sits still in Ready it keeps following the gyro bias and the ADXL375 zero slowly
+  (30 s time constant), so a long wait on the pad doesn't leave stale values. It pauses whenever
+  the rocket is moved.
+- In flight it uses the IMU below about 12 g and blends to the ADXL375 by 14 g (or as soon as the
+  IMU clips), so boost acceleration is no longer cut off at 16 g. If the gyro clips on a pitch or
+  yaw axis or the rocket tumbles, it stops trusting the attitude and switches to a baro-led
+  estimate with a drag-based apogee detector (the `IMU_LOST` event).
+- Every boot logs the complete calibration it is using (all matrices, offsets, gyro bias, ADXL
+  scale, nose axis, read mode) as text rows, plus the reset reason and which sensors answered at
+  power-on, so a flight log can be re-processed without the board.
 
-**Warm-up: calibrating vs flying.** For the calibration procedures, let the board warm up for
-5 minutes first so the IMU offsets settle. For flying it's the other way round: power it on
-cold, after it has acclimatised in outside air, so the first temperature reading is the air
-temperature. The flight firmware's own pad calibration takes care of any IMU warm-up drift.
+**Warm-up: calibrating vs flying.** For the calibration procedures, calibrate at the board's
+running temperature (powered 15 to 20 minutes, covered), see section 2. For flying it's the other
+way round: power it on cold, after it has acclimatised in outside air, so the first temperature
+reading is the air temperature. The pad calibration and the Ready tracking take care of the
+gyro and ADXL375 drift as it warms up. Do the pad calibration (`Recalibrate on pad`) as the last
+thing on the rail.
 
 Changing the layout of `CalData` requires bumping `CAL_VERSION`. Older stored records are then
-ignored, and the board needs recalibrating. Version 2 added the ADXL375 scale-match fields.
+ignored, and the board needs recalibrating. Version 2 added the ADXL375 scale-match fields. The
+alignment is a separate record (`AlignCal`, key `align`, its own version), so adding it didn't
+touch the existing calibration.
 
 ## 6. Troubleshooting
 
@@ -372,8 +559,14 @@ ignored, and the board needs recalibrating. Version 2 added the ADXL375 scale-ma
 | `adxlscale` says not enough shaking on an axis | Shake harder (above 2 g) and longer along that axis. The per-axis count on screen shows progress |
 | `adxlscale` rejects most blocks as rotating | You're swinging the board in an arc. Keep the motion straight, as if sliding it back and forth on a rail |
 | `adxlscale` factor outside 0.85-1.15 | The ADXL375 may be mis-wired, misconfigured or loose, or `accel6` was run with a bad ADXL375 capture. Re-run `accel6`, then `adxlscale` |
-| `gyro` drift is large between halves | The board wasn't warmed up. Wait 5 minutes and re-run |
+| `gyro` drift is large between halves | The board wasn't warmed up. Leave it powered 15 minutes and re-run |
 | `verify` passes one way up but fails another | The `accel6` fit is poor. Redo it with a better jig |
+| `align` never captures in step 2 | It only captures when the reading is 60 to 120° from the nose-up capture (the rocket is lying down) and at least ~54° of roll from earlier positions. Roll it further. If step 1 was captured by mistake while the rocket was lying down, press Enter and start again |
+| `align` fails on fit residual | The rocket slid along the cradle, the cradle rocks, or the tube is bent where it sits in the V's |
+| `align` result is far from -Y | That's the board's real tilt in the bay, which is what it's for. Over ~10° is worth fixing mechanically |
+| Gyro check reads a few % off on all axes the same way | Check the reference first (turntable speed, phone app). If two references agree, note the scale error |
+| Gyro check: wrong sign or swapped axis | Driver or wiring fault. Don't fly until it's fixed |
+| Height check is off by more than 2% | Wrong air temperature first (use a shaded thermometer, not the board). Then weather change during the run (use the bottom-top-bottom average) |
 | `baro` shows drift or steps | Drafts, sunlight, or the sensor being touched. Cover it loosely (foam) and re-run. Persistent steps point to a bad sensor or power supply noise |
 | `bus` shows errors or late reads | Long wires, weak pull-ups or too much bus capacitance. Shorten wires or use stronger pull-ups (2.2 kΩ), or lower the ADXL375 rate as section 3.3 suggests |
 
@@ -393,7 +586,9 @@ ignored, and the board needs recalibrating. Version 2 added the ADXL375 scale-ma
 | `verify [s]` | 3 s | Check the stored calibration |
 | `baro [s]` | 60 s | Barometer bench test |
 | `bus [s] [lsm] [adxl] [bmp]` | 5 s, 833 800 100 Hz | I2C load test |
-| `live` | | Raw and calibrated values as CSV at 10 Hz |
+| `align [n]` | 4 positions | Airframe alignment: nose up, then n roll positions in a cradle (3 to 12) |
+| `align show` / `align clear` | | Print / erase the stored airframe alignment |
+| `live` | | Raw and calibrated values as CSV at 10 Hz (also used for the gyro known-rate check) |
 | `show` | | Print the stored calibration, plus JSON |
 | `dump` | | Last `accel6` face averages as CSV, for `tools/imu_cal_fit.py` |
 | `save` / `clear` | | Write the current calibration to NVS / erase it |
@@ -409,6 +604,9 @@ ignored, and the board needs recalibrating. Version 2 added the ADXL375 scale-ma
 | `verify` | \|a\| within 0.01 g / 0.05 g of 1 g, gyro < 0.3 °/s |
 | `baro` | drift < 1 m, noise σ < 0.5 m, largest step < 1 m |
 | `bus` | measured bus time < 70%, no I2C errors, under 1% late reads |
+| `align` | fit rms < 0.5°, positions spread round the rocket, cradle slope < 10°, nose-up within 30° |
+| Gyro known-rate check (manual) | each axis within 3% of the reference, correct sign |
+| Baro height check (manual) | within 2% (+1 m) of the map height difference |
 
 ### Offline cross-check
 

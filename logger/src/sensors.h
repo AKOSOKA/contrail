@@ -24,8 +24,8 @@ inline bool sensorFresh(const SensorHealth &h, uint32_t nowMs, uint32_t maxAgeMs
     return h.present && (int32_t)(nowMs - h.lastOkMs) < (int32_t)maxAgeMs;
 }
 
-struct ImuRaw   { float ax, ay, az; float gx, gy, gz; float tempC; };  // g, dps
-struct HighGRaw { float ax, ay, az; };                                 // g
+struct ImuRaw   { float ax, ay, az; float gx, gy, gz; float tempC; bool accClip, gyroClip; };  // g, dps
+struct HighGRaw { float ax, ay, az; bool clip; };                                              // g
 struct BaroRaw  { float pressurePa; float tempC; };
 
 class Sensors {
@@ -34,8 +34,17 @@ public:
     // Re-probe anything missing (call about once a second, not in flight-critical paths).
     void reprobe();
 
-    bool readImu(ImuRaw &out);
+    bool readImu(ImuRaw &out);        // output registers, one sample
     bool readHighG(HighGRaw &out);
+
+    // Every sample since the last call (FIFO), or one polled sample if the FIFO is off.
+    // Returns how many were written to out (0..max). Samples are oldest first.
+    int readImuBatch(ImuRaw *out, int max);
+    int readHighGBatch(HighGRaw *out, int max);
+
+    bool imuFifo = false, highgFifo = false;   // FIFO in use (false: polling the output registers)
+    uint32_t imuFifoResets = 0, highgFifoResets = 0;   // overruns / misalignments recovered
+    uint8_t  presentAtBoot = 0;   // bit0 IMU, bit1 ADXL375, bit2 BMP280 found by begin()
     bool readBaro(BaroRaw &out);
 
     // Print every I2C address that answers plus the LSM6 WHO_AM_I (boot and the `i2c` command).
@@ -50,11 +59,18 @@ public:
 private:
     bool initImu();
     bool initHighG();
+    bool imuFifoStart();
+    void imuFifoReset();
+    bool highgFifoStart();
+    void busClear();
     bool initBaro();
     void markOk(SensorHealth &h);
 
     float imuGPerLsb_ = 0.000976f;
     float imuTempLsbPerC_ = 256.0f;
+    uint8_t imuWho_ = 0;
+    float imuTempC_ = 25.0f;
+    uint32_t imuTempMs_ = 0;
 
     // BMP280 trimming
     uint16_t T1_ = 0, P1_ = 0;

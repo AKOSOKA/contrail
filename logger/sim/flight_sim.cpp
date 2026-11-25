@@ -4,7 +4,10 @@
 // glitch, feeds it through FlightEstimator exactly like the firmware does and
 // checks the detected events against the truth. It flies three times: a standard
 // 15 C day, a 0 C day with the pad temperature given to the estimator, and the same
-// cold day without it (to show what the temperature correction buys).
+// cold day without it (to show what the temperature correction buys). Then a 35 g
+// motor that clips the +-16 g IMU, with an ADXL375 whose offsets have drifted since the
+// bench and a gyro bias that drifts while the rocket waits on the pad: once with the
+// ADXL375 fused (it must recover apogee) and once without it (reference).
 //
 //   g++ -O2 -std=c++17 -I../lib/flight_core flight_sim.cpp ../lib/flight_core/flight_estimator.cpp -o flight_sim && ./flight_sim
 //
@@ -58,18 +61,27 @@ static float heightToPressure(float h, float p0, float tC) {
 struct Truth {
     double h = 0, v = 0, a = 0;
     bool launched = false, drogue = false, main = false, landed = false;
-    double tLaunch = 0, tApogee = -1, hApogee = 0, tMainOpen = -1;
+    double tLaunch = 0, tApogee = -1, hApogee = 0, tMainOpen = -1, vMax = 0;
 };
 
 // Flies one synthetic flight. airTempC: true ground air temperature. estTempC: value
 // given to the estimator (NaN = not set, standard 15 C). Returns the apogee error in %.
-static float runFlight(const char *title, float airTempC, float estTempC, bool fullChecks) {
+struct HighThrust {
+    bool on = false;          // 35 g motor, IMU clips at 16 g
+    bool useAdxl = true;      // feed the ADXL375 to the estimator
+};
+
+static float lastVmaxErr = 0;   // % error of the estimated max velocity in the last run
+
+static float runFlight(const char *title, float airTempC, float estTempC, bool fullChecks, HighThrust ht = HighThrust()) {
     printf("=== %s ===\n", title);
     nEvents = 0;
     verbose = fullChecks;
-    const double LAUNCH_T = 25.0;      // pad wait (calibration + ready)
-    const double BURN_S = 2.5;
-    const double THRUST = 75.0;        // m/s^2 specific thrust
+    const double LAUNCH_T = ht.on ? 150.0 : 25.0;  // pad wait (calibration + ready)
+    const double BURN_S = ht.on ? 0.8 : 2.5;
+    const double THRUST = ht.on ? 340.0 : 75.0;    // m/s^2 specific thrust
+    const float  HG_OFFSET[3] = {-0.2f, 0.25f, 0.2f};     // ADXL375 offset drift since the bench (flight 1)
+    const float  BIAS_DRIFT[3] = {0.3f, -0.6f, -0.2f};    // gyro bias change on the pad (board warming up)
     const double K_DRAG = 0.0012;      // body drag coefficient (1/m)
     const double DROGUE_V = 22.0, MAIN_V = 6.0;
     const float  TILT_DEG = 5.0f;      // rail angle, rocket nose = body +Z
@@ -83,6 +95,8 @@ static float runFlight(const char *title, float airTempC, float estTempC, bool f
 
     FlightEstimator est;
     est.begin(cfg, onEvent, nullptr);
+    const float nose[3] = {0, 0, 1};
+    est.setNoseAxis(nose);
     if (estTempC == estTempC) est.setPadTempC(estTempC);
 
     Truth tr;
@@ -112,6 +126,7 @@ static float runFlight(const char *title, float airTempC, float estTempC, bool f
             }
             if (tr.drogue && !tr.main && tr.h <= cfg.main_alt_m) { tr.main = true; tr.tMainOpen = t; }
             tr.v += a * dt;
+            if (tr.v > tr.vMax) tr.vMax = tr.v;
             tr.h += tr.v * dt;
             if (tr.h <= 0 && tr.tApogee > 0) { tr.h = 0; tr.v = 0; a = 0; tr.landed = true; }
         }
@@ -124,6 +139,11 @@ static float runFlight(const char *title, float airTempC, float estTempC, bool f
         float fz = (float)(f / 9.80665);
         float acc[3] = {0, fz * st, fz * ct};   // tilt about body X
         float gyr[3] = {GYRO_BIAS[0], GYRO_BIAS[1], GYRO_BIAS[2]};
+        if (ht.on) {   // bias drifts between 15 s and 45 s on the pad, then stays
+            float k = (float)((t - 15.0) / 30.0);
+            k = k < 0 ? 0 : (k > 1 ? 1 : k);
+            for (int i = 0; i < 3; i++) gyr[i] += k * BIAS_DRIFT[i];
+        }
         float vib = boosting ? 0.4f : 0.004f;
         for (int i = 0; i < 3; i++) { acc[i] += gauss(vib); gyr[i] += gauss(boosting ? 3.0f : 0.1f); }
         if (underCanopy) {   // swinging under the chute
@@ -136,7 +156,22 @@ static float runFlight(const char *title, float airTempC, float estTempC, bool f
         if (uni() < 0.002f) gyr[1] += 400.0f;
         if (tr.landed) { acc[0] = 0.98f + gauss(0.004f); acc[1] = gauss(0.004f); acc[2] = 0.15f + gauss(0.004f); }  // lying on its side
 
-        est.updateImu(t_ms, (float)dt, acc, gyr);
+        if (!ht.on) {
+            est.updateImu(t_ms, (float)dt, acc, gyr);
+        } else {
+            ImuInput in;
+            in.accClip = in.gyroClip = in.highgClip = false;
+            for (int i = 0; i < 3; i++) {
+                // ADXL375: true value + drifted offset + noise, 49 mg steps
+                float h = acc[i] + HG_OFFSET[i] + gauss(0.1f);
+                in.highg[i] = roundf(h / 0.049f) * 0.049f;
+                in.acc[i] = acc[i];
+                if (fabsf(in.acc[i]) > 15.99f) { in.acc[i] = copysignf(15.99f, in.acc[i]); in.accClip = true; }
+                in.gyro[i] = gyr[i];
+            }
+            in.highgValid = ht.useAdxl;
+            est.updateImu(t_ms, (float)dt, in);
+        }
 
         // ---- barometer at 25 Hz with IIR-like lag, noise and a boost glitch ----
         if (step % 20 == 0) {
@@ -156,10 +191,26 @@ static float runFlight(const char *title, float airTempC, float estTempC, bool f
     printf("Estimate: max height %.1f m, max velocity %.1f m/s, IMU clips %u, baro rejects %u\n\n", s.max_h, s.max_v,
            s.imu_clips, s.baro_rejects);
 
+    if (ht.on && ht.useAdxl && fullChecks) {
+        printf("Checks:\n");
+        float gb = 0, hz = 0;
+        for (int i = 0; i < 3; i++) {
+            gb += fabsf(s.gyro_bias[i] - (GYRO_BIAS[i] + BIAS_DRIFT[i]));
+            hz += fabsf(s.highg_zero[i] + HG_OFFSET[i]);
+        }
+        check(gb < 0.1f, "gyro bias drift on the pad tracked to within 0.1 dps (sum of axes)");
+        check(s.highg_zero_ok && hz < 0.06f, "ADXL375 offset drift removed by the pad re-zero (within 0.06 g)");
+        const Logged *ap1 = find(EVT_APOGEE);
+        check(ap1 && fabs(ap1->h - tr.hApogee) / tr.hApogee < 0.05, "apogee within 5 % with the IMU clipped for the whole burn");
+        check(ap1 && fabs(ap1->t / 1000.0 - tr.tApogee) < 1.5, "apogee time within 1.5 s");
+        printf("\n");
+    }
+
     const Logged *ap0 = find(EVT_APOGEE);
     float apErr = ap0 ? (float)((ap0->h - tr.hApogee) / tr.hApogee * 100.0) : 999.0f;
-    printf("Apogee error %+.2f %%\n\n", apErr);
-    if (!fullChecks) return apErr;
+    lastVmaxErr = (float)((s.max_v - tr.vMax) / tr.vMax * 100.0);
+    printf("Apogee error %+.2f %%, max velocity error %+.1f %% (truth %.1f m/s)\n\n", apErr, lastVmaxErr, tr.vMax);
+    if (!fullChecks || ht.on) return apErr;
 
     printf("Checks:\n");
     const Logged *cal = find(EVT_CALIBRATED), *lo = find(EVT_LIFTOFF), *ap = find(EVT_APOGEE);
@@ -190,6 +241,18 @@ int main() {
     printf("Temperature correction checks:\n");
     check(raw > 4.0f, "uncorrected, a 0 C day overreads apogee by more than 4 %");
     check(fabsf(fixed) < 1.5f, "corrected, the 0 C day apogee is within 1.5 %");
+
+
+    HighThrust ht;
+    ht.on = true;
+    runFlight("35 g motor, IMU clipped at 16 g, ADXL375 fused", 15.0f, NAN, true, ht);
+    float fusedV = lastVmaxErr;
+    ht.useAdxl = false;
+    runFlight("35 g motor, IMU clipped, no ADXL375 (reference)", 15.0f, NAN, false, ht);
+    float clipV = lastVmaxErr;
+    printf("High-g checks:\n");
+    check(fabsf(fusedV) < 5.0f, "fused: max velocity within 5 % of truth");
+    check(clipV < -30.0f, "reference: the clipped IMU alone under-reads max velocity by more than 30 %");
 
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;

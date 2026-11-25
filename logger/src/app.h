@@ -59,6 +59,8 @@ struct AppState {
     bool     wifiOn = false;
     bool     logging = false;      // records currently going to flash
     bool     calLsm = false, calGyro = false, calAdxl = false;   // stored calibration in use
+    bool     alignOk = false;                                    // airframe nose axis measured (`align`)
+    bool     imuFifo = false, highgFifo = false;                 // sensors read through their FIFOs
     // Pad air temperature for the baro height scale (see padTempChoose() in main.cpp)
     float    bootTempC = NAN;      // BMP280 reading in the first second after power-on
     float    padTempC = 15.0f;     // value in use

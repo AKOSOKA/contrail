@@ -34,6 +34,8 @@ enum FlightEventCode : uint8_t {
     EVT_TOUCHDOWN           = 8,
     EVT_CALIBRATED          = 9,   // calibration window finished (h = p0 in Pa)
     EVT_BARO_FORCED         = 10,  // baro accepted after too many consecutive 3-sigma rejections
+    EVT_IMU_LOST            = 11,  // attitude lost in flight (gyro clipped / tumbling): baro-led from here
+                                   //   a = reason (1 gyro clipped, 2 tumbling)
 };
 
 struct FlightEvent {

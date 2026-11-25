@@ -65,7 +65,10 @@ let h=row('State',s.state,s.state=='READY'?'g':'a')+row('LoRa link',s.link?'CONN
 +row('Height / velocity',`${s.h} m / ${s.v} m/s`)+row('Baro height',`${s.baro_h} m`)
 +row('Pad air temp',`${s.pad_t} &deg;C (${s.pad_t_src}), power-on ${s.boot_t==null?'--':s.boot_t+' &deg;C'}`,s.pad_t_src=='default 15 C'?'w':'')+row('Tilt',`${s.tilt} deg`)
 +row('Battery',`${s.batt} V`,s.batt<3.6?'w':'')
-+row('IMU calibration',`LSM ${s.cal_lsm?'yes':'NO'}, gyro ${s.cal_gyro?'yes':'NO'}, ADXL ${s.cal_adxl?'yes':'NO'}`,s.cal_lsm&&s.cal_adxl?'g':'w');
++row('IMU calibration',`LSM ${s.cal_lsm?'yes':'NO'}, gyro ${s.cal_gyro?'yes':'NO'}, ADXL ${s.cal_adxl?'yes':'NO'}`,s.cal_lsm&&s.cal_adxl?'g':'w')
++row('Nose axis',s.align?'measured (align)':'default -Y (not aligned)',s.align?'g':'w')
++row('ADXL pad zero',s.hg_zero_ok?s.hg_zero.map(x=>x.toFixed(2)).join(' ')+' g':'not done',s.hg_zero_ok?'g':'w')
++row('Sensor reads',`IMU ${s.imu_fifo?'FIFO':'polled'}, ADXL ${s.hg_fifo?'FIFO':'polled'}`);
 for(const k of ['baro','imu','highg']){const x=s[k];h+=row(k.toUpperCase(),x.ok?`OK  ${x.reads} reads, ${x.errors} err, gap ${x.gap_ms} ms`:(x.present?'STALE':'NOT FOUND'),x.ok?'g':'b')}
 $('st').innerHTML=h;
 $('lg').innerHTML=row('Used',`${s.log_kb} / ${s.log_cap_kb} KB`)+row('Status',s.log_status,s.log_status=='OK'?'g':'w')+row('Dropped records',s.log_dropped);
@@ -101,16 +104,18 @@ static void handleStatus() {
     char bootT[12];
     if (isnan(a.bootTempC)) strcpy(bootT, "null");
     else snprintf(bootT, sizeof(bootT), "%.1f", a.bootTempC);
-    char b[768];
+    char b[1024];
     snprintf(b, sizeof(b),
              "{\"pad_t\":%.1f,\"pad_t_src\":\"%s\",\"boot_t\":%s,\"state\":\"%s\",\"link\":%d,\"gs_rssi\":%d,\"gs_snr\":%.1f,\"fix\":%d,\"sats\":%u,\"sats_view\":%u,\"gnss_silent\":%d,\"hdop\":%.1f,"
              "\"h\":%.1f,\"v\":%.1f,\"baro_h\":%.1f,\"tilt\":%.1f,\"batt\":%.2f,\"log_kb\":%lu,\"log_cap_kb\":%lu,"
-             "\"log_status\":\"%s\",\"log_dropped\":%lu,\"cal_lsm\":%d,\"cal_gyro\":%d,\"cal_adxl\":%d,",
+             "\"log_status\":\"%s\",\"log_dropped\":%lu,\"cal_lsm\":%d,\"cal_gyro\":%d,\"cal_adxl\":%d,"
+             "\"align\":%d,\"imu_fifo\":%d,\"hg_fifo\":%d,\"hg_zero_ok\":%d,\"hg_zero\":[%.3f,%.3f,%.3f],",
              a.padTempC, padTempSourceName(a.padTempSrc), bootT,
              flightStateName(a.snap.state), a.link.up, a.link.gsRssi, a.link.gsSnr, a.gnss.fix, a.gnss.sats, a.gnss.satsView, a.gnss.silent, a.gnss.hdop,
              a.snap.h, a.snap.v, a.snap.baro_h, a.snap.tilt_deg, a.battV, (unsigned long)(flightLog.usedBytes() / 1024),
              (unsigned long)(flightLog.capacity() / 1024), logStatus, (unsigned long)flightLog.dropped(), a.calLsm,
-             a.calGyro, a.calAdxl);
+             a.calGyro, a.calAdxl, a.alignOk, a.imuFifo, a.highgFifo, a.snap.highg_zero_ok, a.snap.highg_zero[0],
+             a.snap.highg_zero[1], a.snap.highg_zero[2]);
     String out(b);
     out += "\"baro\":" + sensor(a.hBaro) + ",\"imu\":" + sensor(a.hImu) + ",\"highg\":" + sensor(a.hHighg) + "}";
     server.send(200, "application/json", out);
