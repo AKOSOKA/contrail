@@ -1,4 +1,4 @@
-# rocket-logger
+# Contrail
 An all-in-one hobby rocketry flight computer using IMUs, barometric pressure data, and GNSS with LoRa telemetry to capture everything that happens from the launch pad to recovery.
 
 
@@ -110,3 +110,7 @@ Simulation (pre-flight checklist item 9):
 cd logger/sim
 g++ -O2 -std=c++17 -I../lib/flight_core flight_sim.cpp ../lib/flight_core/flight_estimator.cpp -o flight_sim && ./flight_sim
 ```
+
+## License
+
+Firmware, tools and the GUI are under the [MIT License](LICENSE). The PCB design files in `logger_pcb/` are under the [CERN Open Hardware Licence v2, Permissive](logger_pcb/LICENSE) (CERN-OHL-P-2.0).
