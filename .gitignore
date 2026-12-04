@@ -1,3 +1,6 @@
 .DS_Store
 ground_station_gui/tiles/
 
+
+# KiCad lock files
+*.lck
